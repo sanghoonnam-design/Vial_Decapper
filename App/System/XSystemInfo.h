@@ -37,7 +37,9 @@ typedef enum
 	FW_MODE_COUNT
 } teXFW_Mode;
 
-#define MODEL_NAME_STR ("Robo-C") // 시스템 모델명 문자열
+/* 시스템 모델명 문자열. 부트로더 진입 시 BootInfo->model(40바이트)과 웹 /status 응답의 model= 에 쓰인다.
+ * 2026-11-24 사용자 요청: 일반 Vial Decapper 장비명(STANOS 과제는 "STANOS-Vial-Decapper", 예전 이름 "Robo-C"). */
+#define MODEL_NAME_STR ("Vial-Decapper")
 
 #define FW_MODE_TEST (FW_MODE_IDLE)
 #define FW_MODE_MAIN_TASK_STOP (FW_MODE_TIMER_STOP)
