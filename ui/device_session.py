@@ -35,6 +35,14 @@ PARAMETERS = (
     ("R 속도", ""), ("R DECAP 설정값", "pulse"),
 )
 
+R_POSITION_RANGE = 8388607  # TMC429 24비트 좌표 한계(F/W R축 허용 범위)
+
+
+def _pulse(value):
+    """Show pulse values as plain integers, never in exponent form."""
+    return str(int(value)) if float(value).is_integer() else format(value, "g")
+
+
 class DeviceSession:
     def __init__(self, send, clock=time.monotonic, report=lambda message: None):
         self.send, self.clock, self.report = send, clock, report
@@ -61,6 +69,12 @@ class DeviceSession:
         self.settings_reload_pending = False
         self.positions = {}
         self.position_at = {}
+        self.live_positions = {}     # 3D 화면용 최근 좌표(동작 중 값 포함, Teaching 판단에는 쓰지 않음)
+        self.live_position_at = {}
+        self.follow_axis = "Z"
+        self.next_follow_poll = 0
+        self.follow_fast_until = 0   # 동작이 끝난 뒤에도 잠시 빠르게 읽어 최종 좌표를 바로 반영한다
+        self.sensor_interval = 1
         self.captured_targets = {}
         self.accept_rpos_capture = False
         self.paired_rpos = None
@@ -103,6 +117,9 @@ class DeviceSession:
         self.last_response = ""
         self.response_serial = 0
         self.pending = None
+        self.pending_user = False   # 대기 중인 명령이 사용자(입력·버튼) 요청인지
+        self.sending_auto = False   # 지금 전송 중인 명령이 자동 조회인지(로그 창 구분용)
+        self._user_next = None
         self.queue = deque()
         self.uncertain = False
         self.motion_wait = False
@@ -171,6 +188,16 @@ class DeviceSession:
         else:
             self.position_at.pop(axis, None)
 
+    def live_position(self, axis, max_age=3):
+        """3D 화면용 최근 좌표. 동작 중에 읽은 값도 포함하며 오래되면 None."""
+        if self._fresh_at(self.live_position_at.get(axis), max_age):
+            return self.live_positions.get(axis)
+        return None
+
+    def _record_live_position(self, axis, value):
+        self.live_positions[axis] = value
+        self.live_position_at[axis] = self.clock()
+
     @property
     def fresh_sensors(self):
         return self.sensors if self._fresh_at(self.sensors_at) else None
@@ -184,8 +211,9 @@ class DeviceSession:
         sensors = self.fresh_sensors
         if sensors is None:
             return None
-        return {(0, 1): "Forward", (1, 0): "Back",
-                (1, 1): "양쪽 미감지", (0, 0): "센서 조합 확인"}[sensors[3:5]]
+        # F/W 2026-11-20부터 GSENSOR 리밋은 1 = 감지
+        return {(1, 0): "Forward", (0, 1): "Back",
+                (0, 0): "양쪽 미감지", (1, 1): "센서 조합 확인"}[sensors[3:5]]
 
     def automatic_block(self):
         if not self.fresh:
@@ -222,8 +250,16 @@ class DeviceSession:
     def _pump(self):
         if self.connected and self.pending is None and self.queue:
             command = self.queue.popleft()
+            user = self._user_next is not None and command == self._user_next
+            self._user_next = None
             self.pending = (command, self.clock()+3)
-            if not self.send(command):
+            self.pending_user = user
+            self.sending_auto = not user
+            try:
+                sent = self.send(command)
+            finally:
+                self.sending_auto = False
+            if not sent:
                 self.pending = None
                 self.queue.clear()
                 self.uncertain = True
@@ -253,6 +289,7 @@ class DeviceSession:
             self.pause_target = None
             self._invalidate_positions()
             self.operation_text = "STOP · 요청 전송 / 정지 확인 대기"
+            self._user_next = command
             self.queue.append(command)
             self._pump()
             return self.pending is not None
@@ -367,9 +404,21 @@ class DeviceSession:
             self.setting_text = "EEPROM 저장 확인 대기"
         elif command in {"SL", "CD", "PL"}:
             self.diagnostic_name = command
+        self._user_next = command
         self.queue.append(command)
         self._pump()
         return self.pending is not None
+
+    def reply_is_auto(self, line):
+        """응답 줄이 자동 조회(주기 조회·연결 확인·후속 확인)의 응답이면 True.
+
+        사용자 명령의 응답이나 출처를 알 수 없는 줄은 False로 두어 명령 로그에 남긴다.
+        장비가 먼저 보내는 LR 완료 알림(LRCOUNT)은 자동 조회 로그로 보낸다."""
+        name = line.strip().split(" ", 1)[0].upper()
+        if name == "LRCOUNT":
+            return True
+        return bool(self.pending and not self.pending_user
+                    and name == self.pending[0].split()[0].upper())
 
     def enqueue_queries(self, commands):
         """Queue read-only synchronization; never queue motion retries."""
@@ -386,6 +435,11 @@ class DeviceSession:
         name, body = match.group(1).upper(), (match.group(2) or "").strip()
         expected = self.pending[0] if self.pending and name == self.pending[0].split()[0] else None
         failed = body in FAILURES or re.fullmatch(r"E\d+", body)
+        if failed and expected and name == "GPOS" and not self.pending_user:
+            # 3D 따라가기용 자동 조회: 제어 주기와 겹친 BUSY는 다음 조회에서 다시 읽는다.
+            self.pending = None
+            self._pump()
+            return
         if failed and name!="PCONFIG":
             if expected:
                 self.last_response = line
@@ -436,6 +490,12 @@ class DeviceSession:
                 if expected and expected.split()[1:] != values[:1]:
                     return
                 axis, value = values[0], int(values[1])
+                self._record_live_position(axis, value)
+                if expected and not self.pending_user:
+                    # 3D 따라가기 자동 조회는 화면용 값만 갱신한다(Teaching·상대 이동 기준값 아님).
+                    self.pending = None
+                    self._pump()
+                    return
                 self._record_position(axis, value)
                 position_read = {axis: value}
             elif name=="RPOS":
@@ -454,6 +514,7 @@ class DeviceSession:
                     return
                 for position_axis, value in readings.items():
                     self._record_position(position_axis, value)
+                    self._record_live_position(position_axis, value)
                 position_read = readings
                 if (self.accept_rpos_capture and self.can_capture_teaching
                         and (len(readings) == 2 or axis in CAPTURE_OFFSETS)):
@@ -485,7 +546,7 @@ class DeviceSession:
                 self.sensors_at = self.clock()
                 self.sensor_idle = bool(self.fresh and self.state.idle and not self.state.busy
                                         and not self.motion_wait and not self.stop_wait)
-                self.next_sensor_poll = self.clock() + 1
+                self.next_sensor_poll = self.clock() + self.sensor_interval
             elif name=="GLR":
                 progress = longrun_fields(body)
                 if not self.track_longrun or (self.lr_operation is not None and progress[1] == self.lr_limit):
@@ -751,7 +812,8 @@ class DeviceSession:
                 self.report("완료를 확인하지 못했습니다. STOP 후 상태를 다시 확인하세요.")
             self.completion_unknown = True
 
-    def tick(self, poll=True, sensors=False):
+    def tick(self, poll=True, sensors=False, follow=False):
+        """follow=True면 3D 따라가기용으로 GPOS Z/R를 번갈아 읽고, 동작 중에는 센서도 더 자주 읽는다."""
         if self.pending and self.clock()>=self.pending[1]:
             command=self.pending[0]
             if command=="PCONFIG":
@@ -767,6 +829,16 @@ class DeviceSession:
         if not poll or not self.connected or self.pending or self.queue:
             return
         now = self.clock()
+        moving = bool(self.motion_wait or self.stop_wait or
+                      (self.state and (self.state.busy or not self.state.idle)))
+        follow = follow and self.extended and not self.track_longrun
+        if moving:
+            self.follow_fast_until = now + 1
+        fast = follow and now < self.follow_fast_until
+        self.sensor_interval = 0.5 if fast else 1
+        self.next_sensor_poll = min(self.next_sensor_poll, now + self.sensor_interval)
+        if fast:
+            self.next_follow_poll = min(self.next_follow_poll, now + 0.1)  # 동작 시작 즉시 빠른 조회로
         if self.lr_terminal and now >= self.lr_deadline:
             self._finish_longrun(self.lr_terminal[0] + " · 최종 횟수 미확인")
         if self.lr_terminal and now >= self.next_longrun_poll:
@@ -793,24 +865,60 @@ class DeviceSession:
         elif self.extended and sensors and now >= self.next_grip_poll:
             command = "GSTA"
             self.next_grip_poll = now + 2
+        elif follow and now >= self.next_follow_poll:
+            command = f"GPOS {self.follow_axis}"
+            self.follow_axis = "R" if self.follow_axis == "Z" else "Z"
+            # 동작 중(과 끝난 뒤 1초)에는 다른 조회가 없는 tick(100 ms)마다, 대기 중에는 1초마다 읽는다.
+            self.next_follow_poll = now + (0.1 if fast else 1) - 0.01
         else:
             return
         self.queue.append(command)
         self._pump()
 
-    def target_in_range(self, axis, target):
-        if not self.extended:return False
+    def axis_limits(self, axis):
+        """Return ((low, high), "") from verified RAM limits, or (None, reason)."""
+        if not self.extended:
+            return None, f"{axis} 리미트를 확인할 수 있는 확장 F/W가 아닙니다."
+        if axis == "R":
+            # F/W CDecap_GetLimits(): 회전축은 PL 8/11/12와 무관하게 TMC429 좌표 범위만 허용한다.
+            return (-R_POSITION_RANGE, R_POSITION_RANGE), ""
         b=self.parameter_base
-        offsets=(7,9,10) if axis=="Z" else (8,11,12)
-        indexes = (b + offset for offset in (*offsets, 13))
-        if any(index not in self.parameters or index in self.setting_unverified for index in indexes):
-            return False
+        offsets=(7,9,10)
+        indexes = [b + offset for offset in (*offsets, 13)]
+        missing = [index for index in indexes if index not in self.parameters]
+        if missing:
+            return None, (f"{axis} 리미트를 아직 읽지 못했습니다(PL {', '.join(map(str, missing))}). "
+                          "Status 탭에서 PL을 조회하세요.")
+        unverified = [index for index in indexes if index in self.setting_unverified]
+        if unverified:
+            return None, (f"{axis} 리미트 변경값이 검증되지 않았습니다"
+                          f"(PL {', '.join(map(str, unverified))}). 값을 다시 읽으세요.")
         limit=self.parameters[b+offsets[0]]
         low,high=-limit,limit
-        if self.parameters[b+13]:
+        soft = bool(self.parameters[b+13])
+        if soft:
             low=max(low,self.parameters[b+offsets[1]])
             high=min(high,self.parameters[b+offsets[2]])
-        return 0<limit<=8388607 and low<high and low<=target<=high
+        if not (0<limit<=8388607 and low<high):
+            detail = f"기본 ±{_pulse(limit)}"
+            if soft:
+                detail += f", 소프트 {_pulse(self.parameters[b+offsets[1]])}~{_pulse(self.parameters[b+offsets[2]])}"
+            return None, f"{axis} 리미트 설정이 유효하지 않습니다({detail} pulse)."
+        return (low, high), ""
+
+    def range_issue(self, axis, target):
+        """Explain why a target cannot pass the PC-side limit check; empty when allowed."""
+        limits, reason = self.axis_limits(axis)
+        if limits is None:
+            return reason
+        low, high = limits
+        if not low <= target <= high:
+            return (f"{axis} 목표 {_pulse(target)} pulse가 "
+                    f"리미트 범위 {_pulse(low)}~{_pulse(high)} pulse 밖입니다.")
+        return ""
+
+    def target_in_range(self, axis, target):
+        return not self.range_issue(axis, target)
 
     def parameter_issue(self, offset, value):
         if offset in {2, 3, 13} and value not in {0, 1}:
@@ -823,8 +931,10 @@ class DeviceSession:
             return "기본 리미트는 1~8388607 pulse입니다."
         if offset in {14, 15, 19, 20} and value <= 0:
             return "속도와 가속도는 0보다 커야 합니다."
-        if offset in {16, 17, 18, 21} and not self.target_in_range("R" if offset == 21 else "Z", value):
-            return "장비 리미트 밖이거나 리미트를 확인하지 못했습니다."
+        if offset in {16, 17, 18, 21}:
+            issue = self.range_issue("R" if offset == 21 else "Z", value)
+            if issue:
+                return issue
         if offset in {0, 1, 2, 3}:
             current = self.parameters.get(self.parameter_base + offset % 2)
             code = self.parameters.get(self.parameter_base + offset % 2 + 2)
@@ -838,7 +948,14 @@ class DeviceSession:
         if offset in {7, 8, 9, 10, 11, 12, 13}:
             values = {i: self.parameters.get(self.parameter_base + i) for i in range(7, 22)}
             values[offset] = value
-            for basic, neg, pos, targets in ((7, 9, 10, (16, 17, 18)), (8, 11, 12, (21,))):
+            if offset in {11, 12}:
+                # R 소프트 리미트는 이동 범위에 쓰이지 않지만 F/W는 음 < 양 순서를 검사한다.
+                low, high = values[11], values[12]
+                if low is None or high is None:
+                    return "먼저 현재 장비 리미트를 읽어주세요."
+                if low >= high:
+                    return "음의 리미트가 양의 리미트보다 작아야 합니다."
+            for basic, neg, pos, targets in ((7, 9, 10, (16, 17, 18)),):
                 if offset not in {basic, neg, pos, 13}:
                     continue
                 limit, low, high = (values[i] for i in (basic, neg, pos))

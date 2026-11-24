@@ -5,6 +5,7 @@ from PySide6.QtWidgets import QMessageBox, QTableWidgetItem
 from ui.device_faults import fault_summary, fault_tooltip
 from ui.device_session import AUTOMATIC, MOTIONS, EXTENDED, PARAMETERS
 from ui.device_telemetry import PHASE_NAMES, RESULT_NAMES, SENSOR_NAMES
+from ui.model_pose import pose_from_session
 
 
 def _phase_name(phase):
@@ -25,12 +26,23 @@ class DeviceControls:
             self._primed_routes.add(source)
             session.enqueue_queries(["PL"])
 
+    def _model_follow_session(self):
+        """3D가 따라갈 세션: 상단에서 연결한 장비 한 대. Longrun 탭·LR 추적 중에는 없음."""
+        if not self.live_model_check.isChecked() or self.motion_tabs.currentWidget() is self.longrun_panel:
+            return None
+        session = self._selected_session()
+        if not (session.responding and session.extended) or session.track_longrun:
+            return None
+        return session
+
     def _tick_sessions(self):
         selected = self.transport_combo.currentData()
         monitor = self.motion_tabs.tabText(self.motion_tabs.currentIndex()) == "Test" or self.live_model_check.isChecked()
+        followed = self._model_follow_session()
         for source,session in self.sessions.items():
+            self._send_deferred_command(source)   # 응답 시간 초과 등으로 대기가 끝난 경우
             session.tick(poll=source == selected or session.motion_wait or session.stop_wait or session.track_longrun,
-                         sensors=source == selected and monitor)
+                         sensors=source == selected and monitor, follow=session is followed)
             self.position_actions[source].tick()
         self.longrun_panel.tick()
         self._refresh_device_controls()
@@ -60,6 +72,11 @@ class DeviceControls:
                     button.setToolTip(auto_block or command)
             elif button.property("position_action"):
                 enabled = action.ready()
+            elif button.property("caplr"):
+                enabled = action.ready() or action.cap_grip_running
+                caption = "CAPLR 중지" if action.cap_grip_running else "CAPLR"
+                if button.text() != caption:
+                    button.setText(caption)
             elif name in {"PAUSE","RESUME"}:
                 enabled = session.can_pause(resume=name == "RESUME")
             elif button.objectName() in {"speed_apply_button","device_clear"}:
@@ -79,7 +96,7 @@ class DeviceControls:
             elif button.objectName() in {"parameter_read","motion_lr"} or name in EXTENDED:
                 enabled = connected and session.extended
                 if button.objectName()=="motion_lr": enabled = enabled and session.can_move
-            if action.active and name != "STOP":
+            if action.active and name != "STOP" and not (button.property("caplr") and action.cap_grip_running):
                 enabled = False
             if batch:
                 enabled = name == "STOP" and (any(m.client.is_connected() for m in self.longrun_panel.modules)
@@ -197,11 +214,25 @@ class DeviceControls:
         cap_text = "보유" if cap else "미보유" if cap is not None else "확인 안 됨"
         vial_text = "감지" if vial else "미감지" if vial is not None else "확인 안 됨"
         self._show_text(self.grip_status_label, f"캡: {cap_text} · 바이알(Forward 마지막 감지): {vial_text}")
-        live = self.live_model_check.isChecked()
-        self.carriage_slider.setEnabled(not live)
-        self.live_model_label.setVisible(live)
-        self._show_text(self.live_model_label, f"Y: {position or '확인 안 됨'} · 캡: {cap_text}")
-        self.device_model_view.set_live_state(live, position, cap)
+        following = self._model_follow_session() is session
+        for control in self.model_preview_controls:
+            control.setEnabled(not following)
+        self.live_model_label.setVisible(following)
+        if not following:
+            self.device_model_view.set_device_pose(None)
+            if self.z_limit_preview_status.text().endswith("(장비)"):
+                self._set_z_preview(self.z_preview_slider.value())
+            return
+        pose = pose_from_session(session)
+        z, r = session.live_position("Z"), session.live_position("R")
+        r_text = f"{pose.r_degrees % 360:.0f}°" if pose.r_degrees is not None else "--"
+        self._show_text(self.live_model_label,
+                        f"Y: {position or '확인 안 됨'} · 캡: {cap_text} · "
+                        f"Z: {z if z is not None else '--'} · R: {r if r is not None else '--'} ({r_text})")
+        if sensors is not None:
+            limit = "상한" if pose.z_upper_limit else "하한" if pose.z_lower_limit else "미감지"
+            self._show_text(self.z_limit_preview_status, f"Z 리미트 · {limit} (장비)")
+        self.device_model_view.set_device_pose(pose)
 
     def _refresh_diagnostic_table(self, session, source):
         name = session.diagnostic_name
@@ -263,8 +294,9 @@ class DeviceControls:
             return
         offset = self.teach_target_combo.currentData()
         axis = "R" if offset==21 else "Z"
-        if not session.target_in_range(axis,value):
-            self._log_error("장비 리미트 밖이거나 리미트를 확인하지 못했습니다.")
+        issue = session.range_issue(axis, value)
+        if issue:
+            self._log_error(f"TEACH 적용 안 함: {issue}")
             return
         self._send_motion_command(f"TEACH {session.parameter_base+offset},{value}")
 

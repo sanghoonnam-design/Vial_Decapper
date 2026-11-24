@@ -5,7 +5,7 @@ import math
 import re
 
 
-SENSOR_NAMES = ("CT", "Z High", "Z Low", "Y Forward", "Y Back",
+SENSOR_NAMES = ("CT", "Z+(아래)", "Z−(HOME)", "Y Forward", "Y Back",
                 "Cap Open", "Cap Close", "Body Open", "Body Close")
 PHASE_NAMES = ("대기", "정지", "HOME", "DECAP", "CAP", "일시정지", "재개", "ORG",
                "R 상대 이동", "R 절대 이동", "Z 상대 이동", "Z 절대 이동",

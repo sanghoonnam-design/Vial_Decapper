@@ -191,11 +191,11 @@ class DeviceControlsTests(unittest.TestCase):
         self.ready()
         w = self.w
         w.live_model_check.setChecked(True)
-        w._log_received(b"GSTA 0,1,1,0,E0000,1,1\r\nGSENSOR 1,1,0,0,1,0,0,1,0\r\n")
+        w._log_received(b"GSTA 0,1,1,0,E0000,1,1\r\nGSENSOR 1,0,1,1,0,0,0,1,0\r\n")
         self.assertIn("Forward", w.live_model_label.text())
         self.assertIn("보유", w.live_model_label.text())
         self.assertFalse(w.carriage_slider.isEnabled())
-        w._log_received(b"GSENSOR 0,1,0,1,1,0,0,1,0\r\n")
+        w._log_received(b"GSENSOR 0,0,1,0,0,0,0,1,0\r\n")
         self.assertIn("양쪽 미감지", w.live_model_label.text())
         self.assertIn("Forward 마지막 감지", w.grip_status_label.text())
         self.assertEqual(self.sent, [])

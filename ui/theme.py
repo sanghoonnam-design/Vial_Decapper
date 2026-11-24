@@ -31,7 +31,7 @@ WINDOW_STYLE = """
         color: #9ad3ce;
     }
     QGroupBox#input_area { padding: 6px; }
-    QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
+    QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
         background: #0d1923;
         border: 1px solid #365364;
         border-radius: 6px;
@@ -39,13 +39,13 @@ WINDOW_STYLE = """
         color: #e4edf3;
         selection-background-color: #376c65;
     }
-    QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #72c9ba; }
+    QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color: #72c9ba; }
     QComboBox QAbstractItemView {
         background: #172531;
         color: #e4edf3;
         selection-background-color: #284e50;
     }
-    QPlainTextEdit#communication_log {
+    QPlainTextEdit#communication_log, QPlainTextEdit#polling_log {
         background: #0c151d;
         color: #d2e2e9;
         font-family: 'Consolas', 'Courier New', monospace;

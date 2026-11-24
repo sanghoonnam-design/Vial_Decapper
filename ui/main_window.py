@@ -4,7 +4,7 @@ import re
 import ipaddress
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtNetwork import QAbstractSocket
 from PySide6.QtWidgets import (
     QFrame,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QDoubleSpinBox,
     QHeaderView,
     QTableWidget,
     QAbstractItemView,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtSerialPort import QSerialPortInfo
 
+from ui.branding import asset_path
 from ui.command_wire import ResponseStream
 from ui.device_controls import DeviceControls
 from ui.device_session import DeviceSession, PARAMETERS, TEACH_OFFSETS
@@ -39,8 +41,14 @@ from ui.serial_command_client import SerialCommandClient
 from ui.device_model_view import DeviceModelView
 from ui.tcp_command_client import TcpCommandClient
 from ui.longrun_panel import LongrunPanel, MODULE_PRESETS
-from ui.position_actions import PositionActions
+from ui.position_actions import CAPLR_DWELL_SECONDS, PositionActions
 from ui.theme import WINDOW_STYLE
+
+
+DEFAULT_BOARD_IP = "192.168.0.170"
+BOARD_TCP_PORT = 8000
+RENODE_BOARD_IP = "192.168.0.1"
+RENODE_TCP_ENDPOINT = ("127.0.0.1", 18200)
 
 
 class MainWindow(DeviceControls, QMainWindow):
@@ -77,6 +85,8 @@ class MainWindow(DeviceControls, QMainWindow):
             report=lambda message, source=source: self._append_log(f"[{source}] {message}"))
             for source, session in self.sessions.items()}
         self._primed_routes = set()
+        # 자동 조회 응답을 기다리는 순간 누른 명령: 그 응답 직후 보낸다(경로별 1개).
+        self._deferred_commands = {}
         self._displayed_speed = None
         self._displayed_parameter = None
         self._teaching_read = None
@@ -111,25 +121,77 @@ class MainWindow(DeviceControls, QMainWindow):
         visual_layout.addWidget(self.device_model_view, 1)
 
         preview_row = QHBoxLayout()
-        preview_row.addWidget(QLabel("이송 미리보기"))
-        preview_row.addWidget(QLabel("뒤"))
+        preview_row.addWidget(QLabel("Y축 이동"))
+        preview_row.addWidget(QLabel("Back"))
         carriage_slider = self.carriage_slider = QSlider(Qt.Orientation.Horizontal)
         carriage_slider.setObjectName("carriage_preview_slider")
         carriage_slider.setRange(0, 100)
-        carriage_slider.setAccessibleName("하단 이송부 앞뒤 위치 미리보기")
-        carriage_slider.setToolTip("3D 미리보기 전용 · 실제 장비는 움직이지 않습니다")
-        carriage_slider.valueChanged.connect(self.device_model_view.set_carriage_position)
+        carriage_slider.setAccessibleName("Y축 Back/Forward 위치 미리보기")
+        carriage_slider.setToolTip("Y축 미리보기 · 실제 장비는 움직이지 않습니다")
+        carriage_slider.valueChanged.connect(
+            lambda value: self._apply_preview_slider(carriage_slider, self.device_model_view.set_carriage_position(value)))
         preview_row.addWidget(carriage_slider, 1)
-        preview_row.addWidget(QLabel("앞"))
+        preview_row.addWidget(QLabel("Forward"))
         visual_layout.addLayout(preview_row)
-        self.live_model_check = QCheckBox("장비 상태 보기 · 읽기 전용")
+
+        self.model_preview_controls = [carriage_slider]
+        head_preview = QGridLayout()
+        self.z_limit_preview_status = QLabel("Z 리미트 · 상한")
+        self.z_limit_preview_status.setObjectName("z_limit_preview_status")
+        self.z_limit_preview_status.setToolTip("화면의 Z축 상·하한 센서 미리보기")
+        for column, (label, name, maximum, motor, update) in enumerate((
+            ("Z축 하강", "z_preview_slider", 100, "PKP235D15A-R2EL", self._set_z_preview),
+            ("R축 회전", "r_preview_slider", 360, "PKP223U09A-SG36", self.device_model_view.set_rotation_degrees),
+        )):
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setObjectName(name)
+            slider.setRange(0, maximum)
+            slider.setAccessibleName(f"{label} 미리보기")
+            slider.setToolTip(f"{label} 미리보기 · {motor}")
+            slider.valueChanged.connect(update)
+            self.model_preview_controls.append(slider)
+            setattr(self, name, slider)
+            head_preview.addWidget(QLabel(label), 0, 2 * column)
+            head_preview.addWidget(slider, 0, 2 * column + 1)
+            head_preview.setColumnStretch(2 * column + 1, 1)
+        cap_gripper_check = QCheckBox("캡 그리퍼 닫기")
+        cap_gripper_check.setObjectName("cap_gripper_preview_check")
+        cap_gripper_check.setToolTip("공압 캡 그리퍼 개폐 미리보기")
+        cap_gripper_check.toggled.connect(
+            lambda closed: self._apply_preview_check(cap_gripper_check, self.device_model_view.set_cap_gripper_closed(closed)))
+        head_preview.addWidget(cap_gripper_check, 1, 0, 1, 2)
+        head_preview.addWidget(self.z_limit_preview_status, 1, 2, 1, 2)
+        body_gripper_check = QCheckBox("바디 그리퍼 닫기")
+        body_gripper_check.setObjectName("body_gripper_preview_check")
+        body_gripper_check.setToolTip("공압 바디 그리퍼 개폐 미리보기")
+        body_gripper_check.toggled.connect(
+            lambda closed: self._apply_preview_check(body_gripper_check, self.device_model_view.set_body_gripper_closed(closed)))
+        head_preview.addWidget(body_gripper_check, 2, 0, 1, 2)
+        self.model_preview_controls += [cap_gripper_check, body_gripper_check]
+        visual_layout.addLayout(head_preview)
+
+        # 상단에서 장비 한 대에 연결되어 있으면 3D가 그 장비의 Z/R 좌표와 센서를 따라 움직인다(Longrun 탭 제외).
+        self.live_model_check = QCheckBox("연결 장비 동작 따라가기 · 읽기 전용")
+        self.live_model_check.setObjectName("live_model_check")
+        self.live_model_check.setChecked(True)
+        self.live_model_check.setToolTip("연결된 장비의 GPOS Z/R · GSENSOR · GSTA 값을 읽어 3D에 표시합니다. "
+                                         "명령은 보내지 않으며 Longrun 탭에서는 따라가지 않습니다.")
         self.live_model_check.toggled.connect(self._refresh_device_controls)
         visual_layout.addWidget(self.live_model_check)
+        # 부품끼리 닿을 때 안내: 미리보기는 닿기 직전에서 멈추고, 따라가기는 1초 넘게 겹치면 빨갛게 표시한다.
+        self.model_contact_label = QLabel("")
+        self.model_contact_label.setObjectName("model_contact_label")
+        self.model_contact_label.setWordWrap(True)
+        self.model_contact_label.setStyleSheet("color: #e0524d;")
+        self.model_contact_label.hide()
+        self.device_model_view.contact_changed.connect(self._show_model_contact)
+        visual_layout.addWidget(self.model_contact_label)
+
         self.live_model_label = self._compact_label("Y / 캡: 확인 안 됨")
         self.live_model_label.hide()
         visual_layout.addWidget(self.live_model_label)
 
-        visual_caption = QLabel("간이 3D 모델 · 실제 치수와 다를 수 있습니다")
+        visual_caption = QLabel("연결 전: 미리보기 조작은 화면에만 적용 · 연결 후: 장비 동작을 따라 움직임")
         visual_caption.setWordWrap(True)
         visual_caption.setObjectName("visual_caption")
         visual_caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -140,7 +202,16 @@ class MainWindow(DeviceControls, QMainWindow):
         right_splitter.setObjectName("right_splitter")
 
         right_splitter.addWidget(self._create_teaching_point_area())
-        right_splitter.addWidget(self._create_command_area())
+        # 아래쪽은 자동 조회 로그(왼쪽 2)와 직접 보낸 명령 로그(오른쪽 3)로 나눈다.
+        log_splitter = self.log_splitter = QSplitter(Qt.Orientation.Horizontal)
+        log_splitter.setObjectName("log_splitter")
+        log_splitter.addWidget(self._create_polling_area())
+        log_splitter.addWidget(self._create_command_area())
+        log_splitter.setStretchFactor(0, 2)
+        log_splitter.setStretchFactor(1, 3)
+        log_splitter.setChildrenCollapsible(False)
+        log_splitter.setSizes([400, 600])
+        right_splitter.addWidget(log_splitter)
 
         content_splitter.addWidget(right_splitter)
         content_splitter.setStretchFactor(0, 1)
@@ -236,8 +307,9 @@ class MainWindow(DeviceControls, QMainWindow):
                                    "DECAP": "캡 열기 · DECAP", "CAP": "캡 닫기 · CAP"}.get(command, command))
                 grid.addWidget(button, index, column)
 
-        test_row(0, "축 이동",
-                    (("Y Forward", "READY 0"), ("Y Backward", "READY 1")))
+        test_row(0, "Y축 이동",
+                    (("Forward", "READY 0"), ("Backward", "READY 1")))
+        grid.addWidget(QLabel("Z축 이동"), 1, 0)
         for column, (caption, name, offset) in enumerate(
                 (("원점 이동", "axis_origin", None), ("CAP UP", "axis_cap_up", 16),
                  ("CAP SIDE", "axis_cap_side", 17)), 1):
@@ -248,8 +320,8 @@ class MainWindow(DeviceControls, QMainWindow):
                               else "F/W 설정 좌표를 읽어 Z축 절대이동 · 설정/EEPROM 변경 없음")
             grid.addWidget(test_button(button), 1, column)
         test_row(2, "그리퍼",
-                    (("바디 ON", "BGRIP 1"), ("바디 OFF", "BGRIP 0"),
-                     ("캡 ON", "CGRIP 1"), ("캡 OFF", "CGRIP 0")))
+                    (("Body Grip", "BGRIP 1"), ("Body Ungrip", "BGRIP 0"),
+                     ("Cap Grip", "CGRIP 1"), ("Cap Ungrip", "CGRIP 0")))
         grid.addWidget(QLabel("속도"), 3, 0)
         self.speed_input = QSpinBox()
         self.speed_input.setObjectName("speed_input")
@@ -376,6 +448,25 @@ class MainWindow(DeviceControls, QMainWindow):
         apply_parameter.setToolTip("선택한 모션 설정을 RAM에 반영합니다.")
         parameter_row.addWidget(apply_parameter)
         layout.addLayout(parameter_row)
+        # 캡 그리퍼 반복(CAPLR): Cap Grip/Ungrip을 입력한 간격(초)마다 번갈아 보낸다.
+        caplr_row = QHBoxLayout()
+        caplr_button = self._action_button("CAPLR", "motion_caplr", self._toggle_caplr)
+        caplr_button.setProperty("caplr", True)
+        caplr_button.setToolTip("Cap Grip(CGRIP 1)과 Cap Ungrip(CGRIP 0)을 오른쪽 간격마다 번갈아 반복합니다. "
+                                "다시 누르거나 STOP으로 중지합니다.")
+        caplr_row.addWidget(caplr_button, 2)
+        caplr_row.addWidget(QLabel("간격"))
+        self.caplr_interval_input = QDoubleSpinBox()
+        self.caplr_interval_input.setObjectName("caplr_interval_input")
+        self.caplr_interval_input.setRange(0.5, 60.0)
+        self.caplr_interval_input.setDecimals(1)
+        self.caplr_interval_input.setSingleStep(0.1)
+        self.caplr_interval_input.setValue(CAPLR_DWELL_SECONDS)
+        self.caplr_interval_input.setSuffix(" 초")
+        self.caplr_interval_input.setToolTip("각 Grip/Ungrip 완료 확인 후 다음 명령까지 기다릴 시간입니다. 반복 중에 바꾸면 다음 대기부터 적용됩니다.")
+        self.caplr_interval_input.valueChanged.connect(self._set_caplr_interval)
+        caplr_row.addWidget(self.caplr_interval_input, 1)
+        layout.addLayout(caplr_row)
         self.setting_status_label = self._compact_label("")
         layout.addWidget(self.setting_status_label)
         self.parameter_combo.currentIndexChanged.connect(self._refresh_device_controls)
@@ -413,7 +504,8 @@ class MainWindow(DeviceControls, QMainWindow):
         self.diagnostic_table.setMinimumHeight(100)
         self.diagnostic_table.setAlternatingRowColors(True)
         diagnostics.addWidget(self.diagnostic_table, 1)
-        self.longrun_panel = LongrunPanel(log=self._append_log, single_endpoint=self._single_endpoint,
+        self.longrun_panel = LongrunPanel(log=self._append_log, poll_log=self._append_poll_log,
+            single_endpoint=self._single_endpoint,
             terminators=lambda: (self.cr_checkbox.isChecked(), self.lf_checkbox.isChecked()),
             initial_ips=MODULE_PRESETS)
         self.motion_tabs.addTab(self.longrun_panel, "Longrun")
@@ -455,14 +547,34 @@ class MainWindow(DeviceControls, QMainWindow):
             return True
         action = self.position_actions[self.transport_combo.currentData()]
         if not stopping and action.active:
-            self._log_error("위치 이동 절차가 진행 중입니다. 중단하려면 STOP을 누르세요.")
+            self._log_error(f"{action.label} 절차가 진행 중입니다. 중단하려면 STOP을 누르세요.")
             return False
         if self._active_command_client() is None:
             self._log_error("Cannot send: connect TCP/IP or UART first.")
             return False
-        result = self._selected_session().request(command)
+        source = self.transport_combo.currentData()
+        session = self.sessions[source]
+        if (not stopping and session.pending and not session.pending_user and not session.queue
+                and source not in self._deferred_commands):
+            # 자동 조회(GSTATE·GPOS 등) 응답을 기다리는 중: 거절하지 않고 그 응답 직후 보낸다.
+            self._deferred_commands[source] = command
+            return True
+        self._deferred_commands.pop(source, None)
+        result = session.request(command)
         self._refresh_device_controls()
         return result
+
+    def _send_deferred_command(self, source):
+        """보류한 명령을 자동 조회 응답이 끝난 뒤 보낸다. 그 사이 연결이 끊기면 버린다."""
+        command = self._deferred_commands.get(source)
+        session = self.sessions[source]
+        if command is None or session.pending or session.queue:
+            return
+        del self._deferred_commands[source]
+        if not session.connected or source != self.transport_combo.currentData():
+            self._log_error(f"{command} · 연결/경로가 바뀌어 보내지 않았습니다.")
+            return
+        session.request(command)
 
     @staticmethod
     def _session_needs_stop(session):
@@ -470,8 +582,10 @@ class MainWindow(DeviceControls, QMainWindow):
                 or (session.state and (session.state.busy or not session.state.idle))))
 
     def _on_motion_tab_changed(self, _index):
-        if self.motion_tabs.tabText(self.motion_tabs.currentIndex()) != "Test":
-            for action in self.position_actions.values():
+        # 위치 이동(Test 탭)과 CAPLR(Teaching 탭)은 시작한 탭을 벗어나면 후속 명령을 멈춘다.
+        tab = self.motion_tabs.tabText(self.motion_tabs.currentIndex())
+        for action in self.position_actions.values():
+            if action.active and tab != ("Teaching" if action.cap_grip_running else "Test"):
                 action.cancel("탭 변경")
         self._refresh_device_controls()
 
@@ -481,8 +595,55 @@ class MainWindow(DeviceControls, QMainWindow):
         self._refresh_device_controls()
         return result
 
+    def _toggle_caplr(self):
+        action = self.position_actions[self.transport_combo.currentData()]
+        if action.cap_grip_running:
+            action.stop_cycle()
+            result = True
+        else:
+            result = action.cap_grip_cycle(self.caplr_interval_input.value())
+        self._refresh_device_controls()
+        return result
+
+    def _set_caplr_interval(self, seconds):
+        for action in self.position_actions.values():
+            action.dwell = seconds
+
     def _send_speed(self):
         self._send_motion_command(f"SPEED {self.speed_input.value()}")
+
+    def _create_polling_area(self) -> QWidget:
+        """프로그램이 주기적으로 보내는 상태 조회와 그 응답만 보여 주는 로그."""
+        polling_area = QGroupBox("자동 조회")
+        polling_area.setObjectName("polling_area")
+        layout = QVBoxLayout(polling_area)
+        buttons = QHBoxLayout()
+        note = QLabel("GSTATE·GSTA·GLR·GSENSOR 등 주기 조회")
+        note.setStyleSheet("font-size: 11px;")
+        note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        buttons.addWidget(note, 1)
+        save_button = QPushButton("Save")
+        save_button.setObjectName("polling_save_button")
+        save_button.clicked.connect(self._save_polling_log)
+        buttons.addWidget(save_button)
+        clear_button = QPushButton("Clear")
+        clear_button.setObjectName("polling_clear_button")
+        clear_button.clicked.connect(self._clear_polling_log)
+        buttons.addWidget(clear_button)
+        for button in (save_button, clear_button):   # 좁은 창에서도 좌우 열 너비가 같도록 작게 둔다
+            button.setStyleSheet("padding: 4px 8px; min-width: 0px;")
+        buttons.setSpacing(4)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.addLayout(buttons)
+        polling_log = self.polling_log = QPlainTextEdit()
+        polling_log.setObjectName("polling_log")
+        polling_log.setReadOnly(True)
+        polling_log.setMaximumBlockCount(10000)
+        polling_log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)  # 좁은 창에서도 한 줄에 하나씩
+        polling_log.setToolTip("자동 상태 조회 TX/RX입니다. 최근 10,000줄을 표시·저장합니다.")
+        polling_log.setPlaceholderText("자동 조회 TX / RX")
+        layout.addWidget(polling_log)
+        return polling_area
 
     def _create_command_area(self) -> QWidget:
         command_area = QGroupBox("Command")
@@ -558,16 +719,20 @@ class MainWindow(DeviceControls, QMainWindow):
         brand_mark.setObjectName("brand_mark")
         brand_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         brand_mark.setFixedSize(36, 36)
+        logo = QIcon(str(asset_path("app_icon.ico"))).pixmap(36, 36)
+        if not logo.isNull():  # 앱 아이콘을 로고로 쓰고, 파일이 없으면 기존 글자 로고를 유지한다
+            brand_mark.setPixmap(logo)
+            brand_mark.setStyleSheet("background: transparent; border: 0;")
         layout.addWidget(brand_mark)
         layout.addWidget(title_label)
         layout.addStretch()
 
         layout.addWidget(QLabel("TCP/IP"))
 
-        ip_address_input = QLineEdit()
+        ip_address_input = self.ip_address_input = QLineEdit()
         ip_address_input.setObjectName("ip_address_input")
         ip_address_input.setPlaceholderText("IP Address")
-        ip_address_input.setText("192.168.0.")
+        ip_address_input.setText(DEFAULT_BOARD_IP)
         ip_address_input.setMaximumWidth(150)
         layout.addWidget(ip_address_input)
 
@@ -575,7 +740,7 @@ class MainWindow(DeviceControls, QMainWindow):
         self.port_input = port_input
         port_input.setObjectName("port_input")
         port_input.setPlaceholderText("Port")
-        port_input.setText("8000")
+        port_input.setText(str(BOARD_TCP_PORT))
         port_input.setMaximumWidth(90)
         layout.addWidget(port_input)
 
@@ -583,6 +748,18 @@ class MainWindow(DeviceControls, QMainWindow):
         self.connect_button = connect_button
         connect_button.setObjectName("connect_button")
         layout.addWidget(connect_button)
+        self.renode_connection_check = QCheckBox("Renode")
+        self.renode_connection_check.setObjectName("renode_connection_check")
+        self.renode_connection_check.setToolTip(
+            f"가상 ISBC {RENODE_BOARD_IP}:{BOARD_TCP_PORT}에 로컬 TCP로 연결"
+        )
+        self.renode_connection_check.toggled.connect(self._set_renode_connection_mode)
+        self.command_client.socket.stateChanged.connect(
+            lambda state: self.renode_connection_check.setEnabled(
+                state == QAbstractSocket.SocketState.UnconnectedState
+            )
+        )
+        layout.addWidget(self.renode_connection_check)
 
         cr_checkbox = QCheckBox("CR")
         cr_checkbox.setObjectName("cr_checkbox")
@@ -625,11 +802,50 @@ class MainWindow(DeviceControls, QMainWindow):
 
         return connection_bar
 
+    @staticmethod
+    def _apply_preview_slider(slider, accepted) -> None:
+        """3D 부품이 닿아 멈춘 위치로 슬라이더를 되돌린다(닿기 직전 값, 내림)."""
+        value = int(accepted) if accepted >= slider.value() else -int(-accepted)
+        if value != slider.value():
+            slider.blockSignals(True)
+            slider.setValue(value)
+            slider.blockSignals(False)
+
+    @staticmethod
+    def _apply_preview_check(check, accepted) -> None:
+        if accepted != check.isChecked():
+            check.blockSignals(True)
+            check.setChecked(accepted)
+            check.blockSignals(False)
+
+    def _show_model_contact(self, text: str) -> None:
+        self.model_contact_label.setText(text)
+        self.model_contact_label.setVisible(bool(text))
+
+    def _set_z_preview(self, percent: int) -> None:
+        self._apply_preview_slider(self.z_preview_slider, self.device_model_view.set_z_position(percent))
+        percent = self.z_preview_slider.value()
+        if self.device_model_view.following:
+            return
+        limit = {0: "상한", 100: "하한"}.get(percent, "미감지")
+        self.z_limit_preview_status.setText(f"Z 리미트 · {limit}")
+
+    def _set_renode_connection_mode(self, enabled: bool) -> None:
+        if enabled:
+            self._physical_tcp_target = (self.ip_address_input.text(), self.port_input.text())
+            host, port = RENODE_BOARD_IP, str(BOARD_TCP_PORT)
+        else:
+            host, port = self._physical_tcp_target
+        self.ip_address_input.setText(host)
+        self.port_input.setText(port)
+        self.ip_address_input.setReadOnly(enabled)
+        self.port_input.setReadOnly(enabled)
+
     def _toggle_connection(self) -> None:
         if self.command_client.socket.state() != QAbstractSocket.SocketState.UnconnectedState:
             self.command_client.disconnect_from_host()
             return
-        host = self.findChild(QLineEdit, "ip_address_input").text().strip()
+        host = self.ip_address_input.text().strip()
         if not host:
             self._append_log("ERROR: Enter an IP address.")
             return
@@ -648,6 +864,11 @@ class MainWindow(DeviceControls, QMainWindow):
         except ValueError:
             self._append_log("ERROR: Port must be between 1 and 65535.")
             return
+        if self.renode_connection_check.isChecked():
+            if (host, port) != (RENODE_BOARD_IP, BOARD_TCP_PORT):
+                self._log_error(f"Renode 연결 주소는 {RENODE_BOARD_IP}:{BOARD_TCP_PORT}입니다.")
+                return
+            host, port = RENODE_TCP_ENDPOINT
         if self.longrun_panel.endpoint_in_use((host, port)):
             self._log_error("Longrun에서 연결 중인 IP입니다. 해당 행의 연결을 먼저 해제하세요.")
             return
@@ -691,8 +912,9 @@ class MainWindow(DeviceControls, QMainWindow):
                     self._log_error("상대 이동 전에 장비 대기 상태에서 현재 축 위치를 Read로 다시 확인하세요.")
                     return
                 target += current
-            if not session.target_in_range(axis,target):
-                self._log_error("장비 리미트 밖이거나 리미트를 확인하지 못했습니다.")
+            issue = session.range_issue(axis, target)
+            if issue:
+                self._log_error(f"MOVE 실행 안 함: {issue}")
                 return
         self._send_motion_command(f"MOVE {mode} {axis} {value}")
 
@@ -761,6 +983,10 @@ class MainWindow(DeviceControls, QMainWindow):
         timestamp = datetime.now().time().isoformat(timespec="milliseconds")
         self.communication_log.appendPlainText(f"[{timestamp}] {message}")
 
+    def _append_poll_log(self, message: str) -> None:
+        timestamp = datetime.now().time().isoformat(timespec="milliseconds")
+        self.polling_log.appendPlainText(f"[{timestamp}] {message}")
+
     def _on_connected(self) -> None:
         self.position_actions["TCP"].cancel("재연결")
         peer = self.command_client.socket.peerAddress()
@@ -775,6 +1001,7 @@ class MainWindow(DeviceControls, QMainWindow):
 
     def _on_disconnected(self) -> None:
         self.position_actions["TCP"].cancel("연결 끊김")
+        self._deferred_commands.pop("TCP", None)
         self.connect_button.setText("Connect")
         self._reset_receive_state("TCP")
         self._append_log("[TCP] Disconnected.")
@@ -793,6 +1020,7 @@ class MainWindow(DeviceControls, QMainWindow):
 
     def _on_uart_disconnected(self) -> None:
         self.position_actions["UART"].cancel("연결 끊김")
+        self._deferred_commands.pop("UART", None)
         self.uart_connect_button.setText("UART Connect")
         self._reset_receive_state("UART")
         self._append_log("UART disconnected.")
@@ -801,20 +1029,25 @@ class MainWindow(DeviceControls, QMainWindow):
         self._refresh_device_controls()
 
     def _log_sent(self, payload: bytes, source="TCP") -> None:
-        self._append_log(f"[{source}] TX: {self._render_bytes(payload)}")
+        # 세션이 자동 조회로 보내는 명령은 왼쪽 자동 조회 창, 나머지는 명령 창에 남긴다.
+        log = self._append_poll_log if self.sessions[source].sending_auto else self._append_log
+        log(f"[{source}] TX: {self._render_bytes(payload)}")
 
     def _log_received(self, payload: bytes, source="TCP") -> None:
         session = self.sessions[source]
         received = False
         for line in self._responses[source].feed(payload):
             received = True
-            self._append_log(f"[{source}] RX: {line}")
+            log = self._append_poll_log if session.reply_is_auto(line) else self._append_log
+            log(f"[{source}] RX: {line}")
             pending = session.pending
             readings = session.receive(line)
             self._prime_device_parameters(source)
             self.position_actions[source].tick()
             if source == self.transport_combo.currentData():
                 self._finish_teaching_read(session, pending, readings)
+        if received:
+            self._send_deferred_command(source)
         if received and source == self.transport_combo.currentData():
             self._refresh_device_controls()
 
@@ -825,14 +1058,23 @@ class MainWindow(DeviceControls, QMainWindow):
     def _render_bytes(payload: bytes) -> str:
         return payload.decode("ascii", errors="backslashreplace").replace("\r", "\\r").replace("\n", "\\n")
 
-    def _save_communication_log(self) -> None:
-        default_name = f"vial_decapper_log_{datetime.now():%Y%m%d_%H%M%S}.txt"
-        filename, _ = QFileDialog.getSaveFileName(self, "Save communication log", default_name, "Text files (*.txt)")
+    def _save_log(self, log, prefix, title) -> None:
+        default_name = f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.txt"
+        filename, _ = QFileDialog.getSaveFileName(self, title, default_name, "Text files (*.txt)")
         if filename:
             try:
-                Path(filename).write_text(self.communication_log.toPlainText(), encoding="utf-8")
+                Path(filename).write_text(log.toPlainText(), encoding="utf-8")
             except OSError as error:
                 self._log_error(f"Log save failed: {error}")
 
+    def _save_communication_log(self) -> None:
+        self._save_log(self.communication_log, "vial_decapper_log", "Save communication log")
+
+    def _save_polling_log(self) -> None:
+        self._save_log(self.polling_log, "vial_decapper_polling", "자동 조회 로그 저장")
+
     def _clear_communication_log(self) -> None:
         self.communication_log.clear()
+
+    def _clear_polling_log(self) -> None:
+        self.polling_log.clear()

@@ -12,6 +12,9 @@ FAULTS = {
     "E2861": ("Y Back 리미트 미감지", "Y축 후진 끝 위치가 제한 시간 안에 확인되지 않았습니다."),
     "E2870": ("캡 그리퍼 열림 미확인", "캡을 놓는 단계에서 그리퍼 열림 조건이 충족되지 않았습니다."),
     "E2880": ("바디 그리퍼 파지 미확인", "바이알 몸체를 잡는 단계에서 파지 센서 조건이 충족되지 않았습니다."),
+    "E2890": ("Z+ 리미트 감지", "Z+(아래쪽) 리미트가 감지되어 Z 이동을 막고 Z/R을 정지했습니다."),
+    "E2891": ("Z− 리미트 감지", "Z−(위쪽, HOME) 리미트가 감지되어 Z 이동을 막고 Z/R을 정지했습니다."),
+    "E2892": ("Z 리미트 동시 감지", "Z+와 Z− 리미트가 동시에 감지되었습니다. 센서와 배선을 확인하세요."),
 }
 
 CONDITIONS = {
@@ -33,10 +36,13 @@ CONDITIONS = {
     "R stop or target not confirmed": "R축 정지 또는 목표 도착 미확인",
     "Z/R move exceeded the time limit": "Z/R 이동 시간 초과",
     "Abnormal Decapper state": "비정상 동작 상태 감지",
+    "Z travel blocked by High limit": "Z+(아래) 리미트 감지로 이동 차단",
+    "Z travel blocked by Low limit": "Z−(위) 리미트 감지로 이동 차단",
+    "Z High and Low limits both active": "Z+·Z− 리미트 동시 감지",
 }
 OPERATIONS = {"READY 0": "Y Forward", "READY 1": "Y Back", "ABNORMAL": "비정상 상태"}
 SENSOR_LABELS = {
-    "H": "Z HOME", "L": "Z Low", "F": "Y Forward", "B": "Y Back",
+    "H": "Z+(아래)", "L": "Z−(HOME)", "F": "Y Forward", "B": "Y Back",
     "Open": "열림", "Close": "닫힘",
 }
 DETAIL_PATTERN = re.compile(
@@ -44,8 +50,8 @@ DETAIL_PATTERN = re.compile(
     r"|phase=(?P<phase>\d+)) - (?P<condition>.+)"
 )
 SENSOR_PATTERN = re.compile(
-    r"(?P<condition>.+) \((?P<inputs>(?:[A-Za-z]+=[01] )+)"
-    r"expected (?P<expected>[A-Za-z]+=[01]|[01]/[01])\)"
+    r"(?P<condition>.+) \((?P<inputs>[A-Za-z]+=[01](?: [A-Za-z]+=[01])*)"
+    r"(?: expected (?P<expected>[A-Za-z]+=[01]|[01]/[01]))?\)"
 )
 
 
@@ -54,10 +60,12 @@ def _describe_condition(condition):
     if sensors:
         actual = " ".join(sensors["inputs"].split())
         expected = sensors["expected"]
+        condition = CONDITIONS.get(sensors["condition"], sensors["condition"])
+        if expected is None:
+            return f"{condition} · 입력 {_sensor_text(actual)} (1=감지)"
         if "/" in expected:
             opened, closed = expected.split("/")
             expected = f"Open={opened} Close={closed}"
-        condition = CONDITIONS.get(sensors["condition"], sensors["condition"])
         return f"{condition} · 입력 {_sensor_text(actual)} / 기대 {_sensor_text(expected)}"
     limit = re.fullmatch(r"(Z|R) (target|position) (-?\d+) outside \[(-?\d+),(-?\d+)\] pulse", condition)
     if limit:

@@ -16,7 +16,7 @@ class OperationDashboardTests(unittest.TestCase):
 
     def test_grip_and_y_are_preserved_separately_from_motion_state(self):
         s = self.s
-        s.receive("GSENSOR 1,1,0,0,1,0,0,1,0")
+        s.receive("GSENSOR 1,0,1,1,0,0,0,1,0")
         s.receive("GSTA 0,1,1,0,E0000,1,1")
         self.assertEqual(s.fresh_grip, (True, True))
         self.assertEqual(s.y_position, "Forward")
@@ -26,7 +26,7 @@ class OperationDashboardTests(unittest.TestCase):
         self.assertIsNone(s.y_position)
 
     def test_automatic_command_rejects_known_missing_ct(self):
-        self.s.receive("GSENSOR 0,1,0,0,1,1,0,1,0")
+        self.s.receive("GSENSOR 0,0,1,1,0,1,0,1,0")
         self.assertFalse(self.s.request("DECAP"))
         self.assertEqual(self.sent, [])
 
@@ -74,7 +74,7 @@ class OperationDashboardTests(unittest.TestCase):
 
     def test_new_idle_operation_invalidates_prior_ct_preflight(self):
         s = self.s
-        s.receive("GSENSOR 1,1,0,0,1,1,0,1,0")
+        s.receive("GSENSOR 1,0,1,1,0,1,0,1,0")
         s.receive("GSTATE 0,1,0,0,0,1,E0000,6,2")
         self.assertFalse(s.request("CAP"))
         self.assertNotIn("CAP", self.sent)

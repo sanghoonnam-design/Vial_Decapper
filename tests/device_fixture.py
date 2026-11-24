@@ -13,7 +13,7 @@ def ready(window, source="TCP", extended=False):
                "PCONFIG 1,35" if extended else "PCONFIG UNSUPPORTED"]
     if extended:
         responses.extend(("GSTATE 0,1,0,0,0,1,E0000,0,0", parameter_snapshot(),
-                          "GSENSOR 1,1,0,0,1,1,0,1,0"))
+                          "GSENSOR 1,0,1,1,0,1,0,1,0"))
     for response in responses:
         window._log_received((response+"\r\n").encode(),source)
     session=window.sessions[source]

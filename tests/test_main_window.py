@@ -93,6 +93,28 @@ class MainWindowTests(unittest.TestCase):
         self.assertIsNone(window.findChild(QPushButton, "motion_spd"))
         self.assertIsNone(window.findChild(QPushButton, "motion_capdecaplr"))
 
+    def test_renode_mode_routes_the_virtual_board_to_the_local_bridge(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        calls = []
+        window.command_client.connect_to_host = lambda *args: calls.append(args)
+        ip = window.findChild(QLineEdit, "ip_address_input")
+        self.assertEqual(ip.text(), "192.168.0.170")
+        window._toggle_connection()
+        self.assertEqual(calls, [("192.168.0.170", 8000)])
+        ip.setText("192.168.0.151")
+        window.port_input.setText("9000")
+        window.renode_connection_check.setChecked(True)
+        self.assertEqual(ip.text(), "192.168.0.1")
+        self.assertEqual(window.port_input.text(), "8000")
+        self.assertTrue(ip.isReadOnly())
+        window._toggle_connection()
+        self.assertEqual(calls[-1], ("127.0.0.1", 18200))
+        window.renode_connection_check.setChecked(False)
+        self.assertEqual(ip.text(), "192.168.0.151")
+        self.assertEqual(window.port_input.text(), "9000")
+        self.assertFalse(ip.isReadOnly())
+
     def test_main_ip_field_rejects_hostnames_before_connection(self):
         window = MainWindow()
         self.addCleanup(window.close)
@@ -418,5 +440,5 @@ class MainWindowTests(unittest.TestCase):
         self.assertEqual(title_label.text(), "Vial Decapper")
         self.assertGreaterEqual(title_label.font().pointSize(), 20)
         self.assertIsNotNone(brand_mark)
-        self.assertEqual(brand_mark.text(), "◈")
+        self.assertFalse(brand_mark.pixmap().isNull())  # 앱 아이콘 로고
         self.assertIsNotNone(model_view)

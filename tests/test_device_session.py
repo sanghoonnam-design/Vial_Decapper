@@ -21,7 +21,7 @@ class DeviceSessionTests(unittest.TestCase):
         s.receive("PCONFIG 1,35" if extended else "PCONFIG E1000")
         if extended:
             s.receive("GSTATE 0,1,0,0,0,1,E0000")
-            s.receive("GSENSOR 1,1,0,0,1,1,0,1,0")
+            s.receive("GSENSOR 1,0,1,1,0,1,0,1,0")
         self.sent.clear()
 
     def test_handshake_is_serialized_and_controls_wait_for_state(self):

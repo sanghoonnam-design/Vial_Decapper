@@ -17,13 +17,17 @@ FAULT_CASES = {
     "E2800": ("CAP", 8, "Z/R move exceeded the time limit"),
     "E2810": ("MOVE A Z", 0, "Z position 160001 outside [-160000,160000] pulse"),
     "E2820": ("ABNORMAL", 0, "Abnormal Decapper state"),
-    "E2850": ("HOME", 3, "Z home sensor not reached during fast search (H=1 L=1 expected H=0)"),
-    "E2851": ("HOME", 6, "Z home sensor did not release (H=0 L=1 expected H=1)"),
-    "E2860": ("READY 0", 0, "Y Forward limit not reached (F=1 B=0 expected F=0)"),
-    "E2861": ("READY 1", 0, "Y Back limit not reached (F=0 B=1 expected B=0)"),
+    "E2850": ("HOME", 3, "Z home sensor not reached during fast search (H=0 L=0 expected L=1)"),
+    "E2851": ("HOME", 6, "Z home sensor did not release (H=0 L=1 expected L=0)"),
+    "E2860": ("READY 0", 0, "Y Forward limit not reached (F=0 B=1 expected F=1)"),
+    "E2861": ("READY 1", 0, "Y Back limit not reached (F=1 B=0 expected B=1)"),
     "E2870": ("CAP", 9, "Cap release not confirmed (Open=0 Close=0 expected 1/0)"),
     "E2880": ("DECAP", 2, "Body hold not confirmed (Open=1 Close=0 expected 0/0)"),
+    "E2890": ("MOVE A Z", 0, "Z travel blocked by High limit (H=1 L=0)"),
+    "E2891": ("MOVE A Z", 0, "Z travel blocked by Low limit (H=0 L=1)"),
+    "E2892": ("HOME", 3, "Z High and Low limits both active (H=1 L=1)"),
 }
+Z_LIMIT_FAULTS = {"E2890", "E2891", "E2892"}
 SEQUENCE_STEPS = {
     "E2800": {"CAP": 8, "DECAP": 8, "UCAP": 8, "UDECAP": 8},
     "E2860": {"CAP": 11, "DECAP": 11, "HOME": 13},
@@ -114,10 +118,12 @@ class SimulatedDevice:
         elif motion:
             if motion.command in steps:
                 operation, step = motion.command, steps[motion.command]
-            elif code == "E2800" and motion.command == "MOVE":
+            elif motion.command == "MOVE" and (code == "E2800" or
+                                               (code in Z_LIMIT_FAULTS and motion.axis == "Z")):
                 mode = "R" if motion.phase in {8, 10} else "A"
                 operation, step = f"MOVE {mode} {motion.axis}", 0
-                condition = f"{motion.axis} stop or target not confirmed"
+                if code == "E2800":
+                    condition = f"{motion.axis} stop or target not confirmed"
         count = f" completed={self.lr_count}" if operation.startswith("LR/") else ""
         self.fault_detail = f"{operation} step={step}{count} - {condition}"
         self.error = code
@@ -142,6 +148,33 @@ class SimulatedDevice:
         self.operation = (self.operation + 1) & 0xFFFFFFFF
         self.result = 1
         self.motion = Motion(command, phase, self.clock() + duration, duration, axis, target)
+        self.motion_from = dict(self.position)
+
+    def _motion_end(self, motion):
+        """이동이 끝났을 때의 Z/R 좌표(시험용 모델). 좌표가 바뀌지 않는 동작이면 None."""
+        command, p = motion.command, self.parameters
+        if command == "MOVE":
+            return {**self.position, motion.axis: motion.target}
+        if command == "HOME":
+            return {"Z": 0, "R": 0}
+        if command == "ORG":
+            return {"Z": p[18], "R": 0}
+        if command == "LR" or (command in {"CAP", "DECAP", "UCAP", "UDECAP"} and
+                               (command.startswith("U") or (self.homed and self.vial_present))):
+            decap = self.lr_phase == 0 if command == "LR" else command.endswith("DECAP")
+            return {"Z": p[18], "R": p[21] if decap else 0}
+        return None
+
+    def _live_position(self, axis):
+        """GPOS: 이동 중에는 시작~도착 좌표를 시간 비율로 이은 중간값을 돌려준다(3D 따라가기 확인용)."""
+        motion = self.motion
+        end = self._motion_end(motion) if motion else None
+        if end is None:
+            return self.position[axis]
+        now = motion.paused_at if motion.paused_at is not None else self.clock()
+        fraction = max(0.0, min(1.0, 1 - (motion.deadline - now) / motion.duration))
+        start = self.motion_from[axis]
+        return round(start + (end[axis] - start) * fraction)
 
     def _cap_action(self, decap):
         self.position.update(Z=self.parameters[18], R=self.parameters[21] if decap else 0)
@@ -155,6 +188,7 @@ class SimulatedDevice:
         command = motion.command
         if command == "LR":
             self._cap_action(self.lr_phase == 0)
+            self.motion_from = dict(self.position)
             if self.lr_phase == 1:
                 self.lr_count += 1
                 if self.lr_limit and self.lr_count >= self.lr_limit:
@@ -194,15 +228,19 @@ class SimulatedDevice:
 
     def _sensors(self):
         cap_switches = (0, 0) if self.cap_held else (int(not self.cap_closed), int(self.cap_closed))
-        return csv(self.vial_present and self.y_forward, self.position["Z"] == 0, False,
-                   not self.y_forward, self.y_forward, *cap_switches,
+        # 리밋은 1 = 감지(F/W 2026-11-20). Z=0은 High 아래라 평소 High/Low 모두 미감지.
+        return csv(self.vial_present and self.y_forward, False, False,
+                   self.y_forward, not self.y_forward, *cap_switches,
                    not self.body_closed, self.body_closed)
 
     def _progress(self):
         return csv(self.lr_count, self.lr_limit, self.lr_phase, self.paused, self.busy)
 
     def _in_range(self, axis, target):
-        limit, lower, upper = (7, 9, 10) if axis == "Z" else (8, 11, 12)
+        if axis == "R":
+            # F/W와 같이 R축은 PL 리미트 없이 TMC429 좌표 범위만 허용한다.
+            return -8388607 <= target <= 8388607
+        limit, lower, upper = 7, 9, 10
         high = self.parameters[limit]
         low = -high
         if self.parameters[13]:
@@ -227,7 +265,7 @@ class SimulatedDevice:
 
     def _query(self, name, args):
         if name == "GPOS":
-            return csv(args[0], self.position[args[0]]) if len(args) == 1 and args[0] in self.position else "INVALID"
+            return csv(args[0], self._live_position(args[0])) if len(args) == 1 and args[0] in self.position else "INVALID"
         if name == "RPOS":
             axes = args or ["Z", "R"]
             if args and (len(args) != 1 or args[0] not in self.position):

@@ -82,6 +82,18 @@ pip install -r requirements.txt
 python main.py
 ```
 
+## Windows EXE build
+
+```powershell
+.venv\Scripts\python.exe -m pip install pyinstaller
+.venv\Scripts\python.exe tools\make_brand_assets.py      # only after changing the icon/splash design
+.venv\Scripts\python.exe -m PyInstaller packaging\vial_decapper.spec --noconfirm --clean
+```
+
+The result is `dist\Vial Decapper.exe`: one file with the app icon, a start-up
+splash screen shown while it unpacks, and Windows file properties. The version
+comes from `APP_VERSION` in `ui/branding.py`.
+
 ## Windows path length note
 
 If PySide6 installation fails with a path-length error, move or clone the project to a shorter path (for example `C:\dev\vial-decapper`) or enable Windows long-path support, recreate `.venv`, and run the installation command again.

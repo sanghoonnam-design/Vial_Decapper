@@ -2,6 +2,9 @@
 from collections import deque
 import re
 
+# CGRIP은 F/W가 출력만 바꾸고 즉시 완료 처리하므로 공압이 움직일 시간을 PC가 기다린다.
+CAPLR_DWELL_SECONDS = 1.5
+
 
 class PositionActions:
     def __init__(self, session, report=lambda message: None):
@@ -12,6 +15,10 @@ class PositionActions:
         self.read_index = None
         self.response_base = 0
         self.expected_operation = None
+        self.grip_next = 1
+        self.cycles = 0
+        self.next_grip_at = 0
+        self.dwell = CAPLR_DWELL_SECONDS
 
     @property
     def active(self):
@@ -33,8 +40,9 @@ class PositionActions:
     def origin(self):
         if not self._begin("원점 이동"):
             return False
-        if not all(self.session.target_in_range(axis, 0) for axis in ("Z", "R")):
-            self.report("Z/R의 0 좌표가 리미트 밖이거나 리미트를 확인하지 못했습니다.")
+        issues = [issue for issue in (self.session.range_issue(axis, 0) for axis in ("Z", "R")) if issue]
+        if issues:
+            self.report(f"{self.label} · 실행 안 함: {' / '.join(issues)}")
             return False
         self.moves.extend((("Z", 0), ("R", 0)))
         return self._next_move()
@@ -53,6 +61,45 @@ class PositionActions:
             return False
         return True
 
+    @property
+    def cap_grip_running(self):
+        return self.active and self.label == "CAPLR"
+
+    def cap_grip_cycle(self, dwell=None):
+        """캡 그리퍼를 CGRIP 1/0으로 번갈아 반복한다. 다음 명령은 앞 명령의 완료 확인 후 dwell초 뒤에 보낸다."""
+        if not self._begin("CAPLR"):
+            return False
+        if dwell is not None:
+            self.dwell = dwell
+        self.grip_next = 1
+        self.cycles = 0
+        return self._send_grip()
+
+    def stop_cycle(self):
+        """사용자 중지: 더 이상 CGRIP을 보내지 않는다. 그리퍼는 마지막 명령 상태로 남는다."""
+        if not self.cap_grip_running:
+            return
+        self.phase = None
+        message = f"CAPLR · 중지 · {self.cycles}회 완료 (그리퍼는 마지막 명령 상태 유지)"
+        self.session.operation_text = message
+        self.report(message)
+
+    def _grip_text(self, state):
+        return f"CAPLR · 캡 {'ON' if self.grip_next else 'OFF'} {state} · {self.cycles}회 완료"
+
+    def _send_grip(self):
+        s = self.session
+        if not s.can_move:
+            self.cancel("CGRIP 전송 전 장비 대기 상태를 확인하지 못했습니다.")
+            return False
+        self.phase = "grip"
+        self.expected_operation = (s.state.operation + 1) & 0xFFFFFFFF
+        if not s.request(f"CGRIP {self.grip_next}"):
+            self.cancel("CGRIP 명령을 전송하지 못했습니다.")
+            return False
+        s.operation_text = self._grip_text("확인 중")
+        return True
+
     def _next_move(self):
         if not self.moves:
             self.phase = None
@@ -60,8 +107,12 @@ class PositionActions:
             return True
         s = self.session
         axis, target = self.moves.popleft()
-        if not s.can_move or not s.target_in_range(axis, target):
-            self.cancel("장비 대기 상태 또는 좌표 리미트를 확인하지 못했습니다.")
+        if not s.can_move:
+            self.cancel(f"{axis}={target} 이동 전 장비 대기 상태를 확인하지 못했습니다.")
+            return False
+        issue = s.range_issue(axis, target)
+        if issue:
+            self.cancel(issue)
             return False
         self.phase = "move"
         self.expected_operation = (s.state.operation + 1) & 0xFFFFFFFF
@@ -75,7 +126,10 @@ class PositionActions:
         if self.active:
             self.phase = None
             self.moves.clear()
-            message = f"{self.label} · 후속 이동 취소: {reason}"
+            if self.label == "CAPLR":
+                message = f"CAPLR · 반복 중단 · {self.cycles}회 완료: {reason}"
+            else:
+                message = f"{self.label} · 후속 이동 취소: {reason}"
             self.session.operation_text = message
             self.report(message)
 
@@ -94,19 +148,31 @@ class PositionActions:
                 return
             match = re.fullmatch(r"PGET\s+([0-9]+),([+-]?[0-9]+)", s.last_response)
             if not match or int(match[1]) != self.read_index:
-                self.cancel("유효한 좌표 응답이 아닙니다.")
+                self.cancel(f"유효한 좌표 응답이 아닙니다: {s.last_response or '응답 없음'}")
                 return
             value = int(match[2])
-            if not s.target_in_range("Z", value):
-                self.cancel("CAP 좌표가 리미트 밖입니다.")
+            issue = s.range_issue("Z", value)
+            if issue:
+                self.cancel(f"F/W 설정 좌표 PL {self.read_index} = {value} pulse · {issue}")
                 return
             self.moves.append(("Z", value))
             self._next_move()
+        elif self.phase == "grip_wait":
+            if s.clock() >= self.next_grip_at and not s.pending and not s.queue:
+                self._send_grip()
         elif not s.pending and not s.queue:
             if s.motion_wait:
                 return
             if (not s.state.has_operation or s.state.operation != self.expected_operation
                     or not s.state.idle or s.state.busy or s.state.result != 2):
                 self.cancel("동작의 정상 완료를 확인하지 못했습니다.")
+                return
+            if self.phase == "grip":
+                if self.grip_next == 0:
+                    self.cycles += 1
+                self.grip_next ^= 1
+                self.phase = "grip_wait"
+                self.next_grip_at = s.clock() + self.dwell
+                s.operation_text = self._grip_text("대기")
                 return
             self._next_move()

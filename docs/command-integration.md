@@ -40,7 +40,7 @@ Failures use INVALID, UNSUPPORTED, RANGE, BUSY, FAIL or an E#### code.
 | LOAD | OK HOME_REQUIRED / FAIL; validated settings apply to RAM/drivers under maintenance lock |
 | GSTATE | busy,homed,error,paused,phase,idle,error_code,operation_id,result |
 | GSTA / ST | busy,enable,homed,error,error_code[,isGripCap,isGripBody] |
-| GSENSOR | CT,ZHigh,ZLow,YForward,YBack,CapOpen,CapClose,BodyOpen,BodyClose (raw bits) |
+| GSENSOR | CT,ZHigh,ZLow,YForward,YBack,CapOpen,CapClose,BodyOpen,BodyClose (every field 1 = detected; limits inverted for display since F/W 2026-11-20) |
 | LR count | LR acknowledgement; count 1..1000000, completes after the final full CAP cycle |
 | GLR | completed_count,limit,cap_decap_phase,paused,busy |
 | SL | STATE=<GSTATE fields>;SENSOR=<GSENSOR fields> |
@@ -83,8 +83,10 @@ started by the current firmware. Check for a valid device handshake.
 TEACH permits offsets 16,17,18,21 only. Status shows the 22 Decapper fields.
 Teaching provides dedicated controls for the four targets and a parameter editor
 for the position limits, acceleration and velocity. The F/W validates parameter values.
-Position preflight uses current RAM basic limits intersected with enabled software
-limits. REL MOVE also requires a recently read position to calculate the endpoint;
+Position preflight for Z uses current RAM basic limits intersected with enabled software
+limits. R is a rotary axis: like the firmware it accepts any TMC429 coordinate in
+±8388607 and ignores offsets 8, 11 and 12 for motion and teaching (the editor still
+requires R negative < positive). REL MOVE also requires a recently read position to calculate the endpoint;
 firmware remains the final validator.
 Relative movement and copying a teaching position require a position read while
 idle. Motion and STOP invalidate previous readings. A limit with an unverified

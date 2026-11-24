@@ -48,12 +48,14 @@ class LongrunModule:
         self.client.disconnected.connect(self.disconnected)
         self.client.received.connect(self.received)
         self.client.sent.connect(lambda data: self.log("TX: " +
-            data.decode("ascii", errors="backslashreplace").replace("\r", "\\r").replace("\n", "\\n")))
+            data.decode("ascii", errors="backslashreplace").replace("\r", "\\r").replace("\n", "\\n"),
+            auto=self.session.sending_auto))
         self.client.error.connect(self.report)
 
-    def log(self, text):
+    def log(self, text, auto=False):
+        """auto=True면 자동 조회 로그 창, 아니면 명령 로그 창에 남긴다."""
         host, port = self.endpoint
-        self.panel.log(f"[LR {host}:{port}] {text}")
+        (self.panel.poll_log if auto else self.panel.log)(f"[LR {host}:{port}] {text}")
 
     def report(self, message):
         self.error = message
@@ -89,7 +91,7 @@ class LongrunModule:
 
     def received(self, data):
         for line in self.responses.feed(data):
-            self.log("RX: " + line)
+            self.log("RX: " + line, auto=self.session.reply_is_auto(line))
             self.session.receive(line)
         self.panel.refresh()
 
@@ -143,10 +145,11 @@ class LongrunModule:
 class LongrunPanel(QWidget):
     def __init__(self, parent=None, log=lambda message: None,
                  client_factory=TcpCommandClient, single_endpoint=lambda: None,
-                 terminators=lambda: (True, True), initial_ips=None):
+                 terminators=lambda: (True, True), initial_ips=None, poll_log=None):
         super().__init__(parent)
         self.setStyleSheet(LONGRUN_STYLE)
         self.log, self.client_factory = log, client_factory
+        self.poll_log = poll_log or log   # 자동 조회 로그(없으면 명령 로그와 같은 곳)
         self.single_endpoint, self.terminators = single_endpoint, terminators
         self.rows = []
         self.archived = []
