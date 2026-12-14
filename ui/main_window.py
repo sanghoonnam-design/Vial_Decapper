@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
-import re
 import ipaddress
+import re
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont, QIcon
@@ -36,7 +36,8 @@ from PySide6.QtSerialPort import QSerialPortInfo
 from ui.branding import asset_path
 from ui.command_wire import ResponseStream
 from ui.device_controls import DeviceControls
-from ui.device_session import DeviceSession, PARAMETERS, TEACH_OFFSETS
+from ui.device_session import AUTO_STATUS_POLL, DeviceSession, PARAMETERS, TEACH_OFFSETS, wire_value_issue
+from ui.device_telemetry import axis_text, decimal_input
 from ui.serial_command_client import SerialCommandClient
 from ui.device_model_view import DeviceModelView
 from ui.tcp_command_client import TcpCommandClient
@@ -49,6 +50,19 @@ DEFAULT_BOARD_IP = "192.168.0.170"
 BOARD_TCP_PORT = 8000
 RENODE_BOARD_IP = "192.168.0.1"
 RENODE_TCP_ENDPOINT = ("127.0.0.1", 18200)
+# 끝나면 현재 위치를 자동으로 한 번 읽는 동작(축 위치를 바꾸는 명령만; DECAP/CAP·LR·그리퍼는 제외)
+AUTO_READ_MOTIONS = {"HOME", "ORG", "READY", "MOVE"}
+# 자동 조회 로그 탭(2026-12-03 사용자 요청): 모든 줄은 '전체' 탭에, 같은 줄을 명령별 탭에 한 번 더 넣는다.
+POLL_TABS = ("GSTA", "GPOS", "GSENSOR", "GLR", "기타")
+POLL_TAB_OF = {"GSTA": "GSTA", "ST": "GSTA", "GPOS": "GPOS", "GSENSOR": "GSENSOR",
+               "GLR": "GLR", "LRCOUNT": "GLR"}   # LR 사이클 완료 알림은 진행 횟수라 GLR 탭에
+_POLL_NAME = re.compile(r"\b(?:TX|RX): ([A-Za-z?]+)")
+
+
+def poll_tab(message):
+    """자동 조회 로그 한 줄이 들어갈 명령별 탭 이름(VERSION·PCONFIG·PL·PGET·GERD 등은 '기타')."""
+    match = _POLL_NAME.search(message)
+    return POLL_TAB_OF.get(match[1].upper(), "기타") if match else "기타"
 
 
 class MainWindow(DeviceControls, QMainWindow):
@@ -78,7 +92,8 @@ class MainWindow(DeviceControls, QMainWindow):
 
         self.sessions = {
             source: DeviceSession(lambda command, source=source: self._send_to_route(source, command),
-                                  report=lambda message, source=source: self._log_error(f"[{source}] {message}"))
+                                  report=lambda message, source=source: self._log_error(f"[{source}] {message}"),
+                                  status_poll=AUTO_STATUS_POLL)
             for source in ("TCP", "UART")
         }
         self.position_actions = {source: PositionActions(session,
@@ -87,9 +102,14 @@ class MainWindow(DeviceControls, QMainWindow):
         self._primed_routes = set()
         # 자동 조회 응답을 기다리는 순간 누른 명령: 그 응답 직후 보낸다(경로별 1개).
         self._deferred_commands = {}
+        # PL ROAD: 엑셀 PL 값을 한 항목씩 RAM에 적용하는 진행 상태(경로별 1개)와 마지막으로 연 파일
+        self.pl_road_runs = {}
+        self.pl_road_path = None
         self._displayed_speed = None
         self._displayed_parameter = None
         self._teaching_read = None
+        self._move_auto_read = None   # (경로, 세션): HOME·ORG·READY·MOVE가 끝나면 현재 위치를 자동으로 읽는다
+        self._rel_move_after_read = None   # (경로, 세션, 축, 값, 전송값): 위치를 읽은 뒤 이어서 보낼 REL MOVE
         self.setMenuWidget(self._create_connection_bar())
         self.setCentralWidget(self._create_workspace())
         self.session_timer = QTimer(self)
@@ -202,15 +222,16 @@ class MainWindow(DeviceControls, QMainWindow):
         right_splitter.setObjectName("right_splitter")
 
         right_splitter.addWidget(self._create_teaching_point_area())
-        # 아래쪽은 자동 조회 로그(왼쪽 2)와 직접 보낸 명령 로그(오른쪽 3)로 나눈다.
+        # 아래쪽은 자동 조회 로그(왼쪽)와 직접 보낸 명령 로그(오른쪽)를 1:1로 나눈다
+        # (2026-12-03: 자동 조회에 명령별 탭을 두면서 2:3에서 넓힘).
         log_splitter = self.log_splitter = QSplitter(Qt.Orientation.Horizontal)
         log_splitter.setObjectName("log_splitter")
         log_splitter.addWidget(self._create_polling_area())
         log_splitter.addWidget(self._create_command_area())
-        log_splitter.setStretchFactor(0, 2)
-        log_splitter.setStretchFactor(1, 3)
+        log_splitter.setStretchFactor(0, 1)
+        log_splitter.setStretchFactor(1, 1)
         log_splitter.setChildrenCollapsible(False)
-        log_splitter.setSizes([400, 600])
+        log_splitter.setSizes([500, 500])
         right_splitter.addWidget(log_splitter)
 
         content_splitter.addWidget(right_splitter)
@@ -282,6 +303,7 @@ class MainWindow(DeviceControls, QMainWindow):
                     button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
                 row.addWidget(button)
             rows.addLayout(row)
+            return row
 
         automatic = page("Test")
         automatic.setSpacing(2)
@@ -316,7 +338,7 @@ class MainWindow(DeviceControls, QMainWindow):
             button = self._action_button(caption, name,
                 lambda checked=False, offset=offset: self._start_position_action(offset))
             button.setProperty("position_action", True)
-            button.setToolTip("현재 좌표계에서 Z=0 후 R=0 이동 · HOME 탐색 없음" if offset is None
+            button.setToolTip("현재 좌표계에서 Z축만 0으로 이동 · R·Y 그대로 · HOME 탐색 없음" if offset is None
                               else "F/W 설정 좌표를 읽어 Z축 절대이동 · 설정/EEPROM 변경 없음")
             grid.addWidget(test_button(button), 1, column)
         test_row(2, "그리퍼",
@@ -375,8 +397,8 @@ class MainWindow(DeviceControls, QMainWindow):
 
         position_input = QLineEdit()
         position_input.setObjectName("move_position_input")
-        position_input.setMaxLength(11)
-        position_input.setPlaceholderText("Position (pulse)")
+        position_input.setMaxLength(16)
+        position_input.setPlaceholderText("Z (mm)")   # 축에 따라 Z mm / R 바퀴로 바뀜
         position_input.setClearButtonEnabled(True)
         position_input.setMinimumWidth(80)
         move_row.addWidget(position_input, 1)
@@ -413,22 +435,33 @@ class MainWindow(DeviceControls, QMainWindow):
         for title, offset in (("Z 캡 위 위치",16),("Z 캡 옆 위치",17),("Z 원위치",18),("R DECAP 설정값",21)):
             self.teach_target_combo.addItem(title, offset)
         self.teach_value_input = QLineEdit()
-        self.teach_value_input.setPlaceholderText("pulse")
+        self.teach_value_input.setPlaceholderText("mm")   # R DECAP 선택 시 바퀴(0.1 단위)
+        self.teach_target_combo.currentIndexChanged.connect(self._refresh_device_controls)
         teach_row.addWidget(self.teach_target_combo)
         teach_row.addWidget(self.teach_value_input,1)
         teach_row.addWidget(self._action_button("적용", "teach_apply", self._apply_teach))
         layout.addLayout(teach_row)
         save_row = QHBoxLayout()
-        for axis in ("Z", "R"):
+        # 2026-12-01 사용자 요청: SAVE R 버튼은 없앤다(R DECAP은 '적용' 후 SAVE 1로 저장)
+        for axis in ("Z",):
             button = self._action_button(f"SAVE {axis}", f"teach_save_{axis.lower()}",
                                          lambda checked=False, axis=axis: self._save_captured_axis(axis))
             button.setProperty("save_teaching_axis", axis)
             button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             button.setStyleSheet("font-size:12px; padding:3px 6px;")
             save_row.addWidget(button, 1)
+        # 2026-12-01 사용자 요청: '적용'(RAM)한 티칭·설정을 버튼으로 EEPROM에 저장(SAVE 1)
+        save_all = self._action_button("EEPROM 저장", "teach_save_all", self._save_all_settings)
+        save_all.setToolTip("장비 RAM의 설정 전체(적용한 티칭 위치·모션 설정)를 EEPROM에 저장합니다. "
+                            "저장하지 않은 SAVE Z 캡처값은 지워집니다.")
+        save_all.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        save_all.setStyleSheet("font-size:12px; padding:3px 6px;")
+        save_row.addWidget(save_all, 1)
         layout.addLayout(save_row)
-        self.teach_target_combo.setToolTip("적용은 RAM에 반영합니다. SAVE Z는 Z CAP UP, SAVE R은 R DECAP 캡처값을 저장합니다.")
-        rpos_button.setToolTip("현재 위치를 읽습니다. HOME 완료 후 대기 중에는 Z/R 위치를 읽어 저장 후보로 표시합니다.")
+        self.teach_target_combo.setToolTip("적용은 RAM에 반영합니다. EEPROM 저장으로 전원을 꺼도 남게 합니다. "
+                                           "SAVE Z는 Z CAP UP 캡처값만 바로 저장합니다.")
+        rpos_button.setToolTip("현재 위치를 읽습니다. HOME 완료 후 대기 중에는 Z/R 위치를 읽어 저장 후보로 표시합니다. "
+                               "MOVE Send로 움직이면 끝난 뒤 자동으로 한 번 읽습니다.")
         parameter_row = QHBoxLayout()
         self.parameter_combo = QComboBox()
         for offset,(title,unit) in enumerate(PARAMETERS):
@@ -491,7 +524,22 @@ class MainWindow(DeviceControls, QMainWindow):
         self.move_axis_combo.currentIndexChanged.connect(self._refresh_device_controls)
 
         diagnostics = page("Status")
-        command_row(diagnostics, "조회", (("SL", "SL"), ("CD", "CD"), ("PL", "PL")))
+        query_row = command_row(diagnostics, "조회", (("SL", "SL"), ("CD", "CD"), ("PL", "PL")))
+        # SL·CD·PL 마지막 조회 값을 엑셀로 저장. 장비 명령이 아니라 연결이 끊겨도 저장 가능.
+        self.status_excel_button = QPushButton("EXCEL SAVE")
+        self.status_excel_button.setObjectName("status_excel_save")
+        self.status_excel_button.setEnabled(False)
+        self.status_excel_button.setMinimumHeight(28)
+        self.status_excel_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.status_excel_button.setToolTip("SL · CD · PL 중 하나 이상 조회한 뒤 저장할 수 있습니다.")
+        self.status_excel_button.clicked.connect(self._save_status_excel)
+        query_row.addWidget(self.status_excel_button)
+        # 엑셀 PL 시트의 값 열(예: 2mL Vial)을 골라 장비 모션 설정(RAM)에 차례로 적용
+        pl_road = self._action_button("PL ROAD", "pl_road", self._open_pl_road)
+        pl_road.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        pl_road.setToolTip("엑셀 PL 시트에서 값 열(바이알 종류)을 골라 장비 현재값과 비교한 뒤, "
+                           "체크한 항목을 RAM에 적용합니다. 장비 대기 상태에서만 가능합니다.")
+        query_row.addWidget(pl_road)
         self.diagnostic_label = self._compact_label("SL 상태 · CD 제어값 · PL 설정")
         diagnostics.addWidget(self.diagnostic_label)
         self.diagnostic_table = QTableWidget(0, 2)
@@ -509,8 +557,37 @@ class MainWindow(DeviceControls, QMainWindow):
             terminators=lambda: (self.cr_checkbox.isChecked(), self.lf_checkbox.isChecked()),
             initial_ips=MODULE_PRESETS)
         self.motion_tabs.addTab(self.longrun_panel, "Longrun")
+        self._create_live_status_page()
         self.motion_tabs.currentChanged.connect(self._on_motion_tab_changed)
         return input_area
+
+    def _create_live_status_page(self):
+        """상태 조회 탭: 자동 조회 값(GSTA·GPOS·GSENSOR·GLR)을 뜻과 함께 실시간 표로 보인다.
+
+        이 탭을 보는 동안에는 GSENSOR·GPOS도 자동으로 읽는다(_tick_sessions). 명령은 보내지 않는다."""
+        page = self.live_status_page = QWidget()
+        page.setObjectName("motion_page")
+        page.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        rows = QVBoxLayout(page)
+        rows.setContentsMargins(8, 8, 8, 8)
+        rows.setSpacing(4)
+        self.live_status_label = self._compact_label(
+            "선택한 연결(TCP/UART)의 최근 자동 조회 값 · 3초 넘게 갱신되지 않은 값은 흐리게 표시")
+        rows.addWidget(self.live_status_label)
+        table = self.live_status_table = QTableWidget(0, 3)
+        table.setObjectName("live_status_table")
+        table.setHorizontalHeaderLabels(("항목 · 뜻", "값", "출처 · 갱신"))
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(20)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        table.setMinimumHeight(100)
+        rows.addWidget(table, 1)
+        self.motion_tabs.addTab(page, "상태 조회")
 
     def _compact_label(self, text):
         label = QLabel(text)
@@ -539,6 +616,8 @@ class MainWindow(DeviceControls, QMainWindow):
         if stopping:
             for action in self.position_actions.values():
                 action.cancel("STOP 요청")
+            for run in self.pl_road_runs.values():
+                run.cancel("STOP 요청으로 중지했습니다.")
         if stopping and self.motion_tabs.currentWidget() is self.longrun_panel:
             self.longrun_panel.stop_all()
             for session in self.sessions.values():
@@ -549,6 +628,10 @@ class MainWindow(DeviceControls, QMainWindow):
         if not stopping and action.active:
             self._log_error(f"{action.label} 절차가 진행 중입니다. 중단하려면 STOP을 누르세요.")
             return False
+        road = self.pl_road_runs.get(self.transport_combo.currentData())
+        if not stopping and road is not None and road.active:
+            self._log_error("PL ROAD 적용이 진행 중입니다. 중단하려면 STOP을 누르세요.")
+            return False
         if self._active_command_client() is None:
             self._log_error("Cannot send: connect TCP/IP or UART first.")
             return False
@@ -558,11 +641,19 @@ class MainWindow(DeviceControls, QMainWindow):
                 and source not in self._deferred_commands):
             # 자동 조회(GSTATE·GPOS 등) 응답을 기다리는 중: 거절하지 않고 그 응답 직후 보낸다.
             self._deferred_commands[source] = command
+            self._arm_position_read(source, session, command)
             return True
         self._deferred_commands.pop(source, None)
         result = session.request(command)
+        if result:
+            self._arm_position_read(source, session, command)
         self._refresh_device_controls()
         return result
+
+    def _arm_position_read(self, source, session, command):
+        """2026-12-01 사용자 요청: 위치를 바꾸는 동작이 끝나면 Read를 누르지 않아도 한 번 읽는다(_tick_move_auto_read)."""
+        if command.split()[0].upper() in AUTO_READ_MOTIONS:
+            self._move_auto_read = (source, session)
 
     def _send_deferred_command(self, source):
         """보류한 명령을 자동 조회 응답이 끝난 뒤 보낸다. 그 사이 연결이 끊기면 버린다."""
@@ -585,7 +676,8 @@ class MainWindow(DeviceControls, QMainWindow):
         # 위치 이동(Test 탭)과 CAPLR(Teaching 탭)은 시작한 탭을 벗어나면 후속 명령을 멈춘다.
         tab = self.motion_tabs.tabText(self.motion_tabs.currentIndex())
         for action in self.position_actions.values():
-            if action.active and tab != ("Teaching" if action.cap_grip_running else "Test"):
+            # 상태 조회 탭은 읽기 전용이라 그 탭으로 옮겨 지켜봐도 진행 중인 동작을 멈추지 않는다.
+            if action.active and tab not in {"Teaching" if action.cap_grip_running else "Test", "상태 조회"}:
                 action.cancel("탭 변경")
         self._refresh_device_controls()
 
@@ -618,7 +710,7 @@ class MainWindow(DeviceControls, QMainWindow):
         polling_area.setObjectName("polling_area")
         layout = QVBoxLayout(polling_area)
         buttons = QHBoxLayout()
-        note = QLabel("GSTATE·GSTA·GLR·GSENSOR 등 주기 조회")
+        note = QLabel("명령별 탭 · '전체'에 모든 줄")
         note.setStyleSheet("font-size: 11px;")
         note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         buttons.addWidget(note, 1)
@@ -632,17 +724,35 @@ class MainWindow(DeviceControls, QMainWindow):
         buttons.addWidget(clear_button)
         for button in (save_button, clear_button):   # 좁은 창에서도 좌우 열 너비가 같도록 작게 둔다
             button.setStyleSheet("padding: 4px 8px; min-width: 0px;")
+        save_button.setToolTip("보고 있는 탭의 로그를 저장합니다.")
+        clear_button.setToolTip("모든 탭의 자동 조회 로그를 지웁니다.")
         buttons.setSpacing(4)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.addLayout(buttons)
-        polling_log = self.polling_log = QPlainTextEdit()
-        polling_log.setObjectName("polling_log")
-        polling_log.setReadOnly(True)
-        polling_log.setMaximumBlockCount(10000)
-        polling_log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)  # 좁은 창에서도 한 줄에 하나씩
-        polling_log.setToolTip("자동 상태 조회 TX/RX입니다. 최근 10,000줄을 표시·저장합니다.")
-        polling_log.setPlaceholderText("자동 조회 TX / RX")
-        layout.addWidget(polling_log)
+        tabs = self.polling_tabs = QTabWidget()
+        tabs.setObjectName("polling_tabs")
+        tabs.setUsesScrollButtons(True)   # 아주 좁은 창에서는 탭을 화살표로 넘긴다
+        self.polling_logs = {}
+        self._poll_user_hscroll = set()   # 사용자가 가로 스크롤을 직접 옮긴 탭
+        for name in ("전체", *POLL_TABS):
+            log = QPlainTextEdit()
+            log.setObjectName("polling_log" if name == "전체" else
+                              f"polling_log_{'other' if name == '기타' else name}")
+            log.setReadOnly(True)
+            log.setMaximumBlockCount(10000)
+            log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)  # 좁은 창에서도 한 줄에 하나씩
+            log.setToolTip(f"{'모든 자동 조회' if name == '전체' else name + ' 자동 조회'} TX/RX입니다. "
+                           "최근 10,000줄을 표시·저장합니다.")
+            log.setPlaceholderText("자동 조회 TX / RX" if name == "전체" else f"{name} TX / RX")
+            # 끌기·화살표·휠 등 사용자 조작만 actionTriggered를 낸다(setValue는 내지 않음)
+            log.horizontalScrollBar().actionTriggered.connect(
+                lambda _action, name=name: self._poll_user_hscroll.add(name))
+            self.polling_logs[name] = log
+            tabs.addTab(log, name)
+        tabs.setTabToolTip(POLL_TABS.index("GLR") + 1, "GLR 조회와 장비의 LR 사이클 완료 알림(LRCOUNT)")
+        tabs.setTabToolTip(POLL_TABS.index("기타") + 1, "VERSION·PCONFIG·PL·PGET·GERD·RPOS 등")
+        self.polling_log = self.polling_logs["전체"]
+        layout.addWidget(tabs)
         return polling_area
 
     def _create_command_area(self) -> QWidget:
@@ -894,21 +1004,33 @@ class MainWindow(DeviceControls, QMainWindow):
         super().closeEvent(event)
 
     def _send_teaching_point(self) -> None:
-        position = self.move_position_input.text().strip()
-        if not re.fullmatch(r"[+-]?[0-9]+", position):
-            self._log_error("Position must be an integer.")
-            return
-        value = int(position)
-        if not -2147483648 <= value <= 2147483647:
-            self._log_error("Position must fit a signed 32-bit pulse value.")
-            return
+        # F/W 2026-11-26: MOVE 값은 Z mm, R 회전수(바퀴). 소수 허용, 장비가 가장 가까운 pulse로 바꾼다.
         mode,axis = self.move_mode_combo.currentData(),self.move_axis_combo.currentData()
+        parsed = decimal_input(self.move_position_input.text())
+        if parsed is None:
+            self._log_error(f"{axis} 위치는 {'mm' if axis == 'Z' else '회전수(바퀴)'} 숫자로 입력하세요.")
+            return
+        value, wire = parsed
+        issue = wire_value_issue(axis, value)
+        if issue:
+            self._log_error(f"MOVE 실행 안 함: {issue}")
+            return
+        self._teaching_move(mode, axis, value, wire)
+
+    def _teaching_move(self, mode, axis, value, wire, read_first=True):
+        """MOVE 전송. REL인데 최근 위치(3초 이내)가 없으면 먼저 위치를 읽고 읽힌 뒤 이어서 보낸다."""
+        source = self.transport_combo.currentData()
         session = self._selected_session()
         if session.extended:
             target = value
             if mode == "R":
                 current = session.fresh_position(axis)
                 if current is None:
+                    # 2026-12-01 사용자 요청: Read를 다시 누르지 않게 먼저 읽고 이어서 이동(_tick_rel_move_after_read)
+                    if read_first and session.can_move and self._send_rpos_command(axis):
+                        self._rel_move_after_read = (source, session, axis, value, wire)
+                        self._append_log(f"상대 이동 전 현재 {axis} 위치를 먼저 읽고 이어서 MOVE R {axis} {wire}를 보냅니다.")
+                        return
                     self._log_error("상대 이동 전에 장비 대기 상태에서 현재 축 위치를 Read로 다시 확인하세요.")
                     return
                 target += current
@@ -916,11 +1038,11 @@ class MainWindow(DeviceControls, QMainWindow):
             if issue:
                 self._log_error(f"MOVE 실행 안 함: {issue}")
                 return
-        self._send_motion_command(f"MOVE {mode} {axis} {value}")
+        self._send_motion_command(f"MOVE {mode} {axis} {wire}")
 
-    def _send_rpos_command(self) -> None:
+    def _send_rpos_command(self, axis=None) -> bool:
         session = self._selected_session()
-        axis = self.move_axis_combo.currentData()
+        axis = axis or self.move_axis_combo.currentData()
         if session.teaching_read_captures:
             command = "RPOS"
         elif session.extended:
@@ -930,11 +1052,13 @@ class MainWindow(DeviceControls, QMainWindow):
             command = "RPOS"
         else:
             self._log_error("R 위치 조회에는 확장 F/W가 필요합니다.")
-            return
+            return False
         target = self.teach_target_combo.currentData()
         text = self.teach_value_input.text()
         if self._send_motion_command(command):
             self._teaching_read = (session.pending, target, text)
+            return True
+        return False
 
     def _finish_teaching_read(self, session, pending, readings):
         if not self._teaching_read or self._teaching_read[0] is not pending or session.pending is pending:
@@ -947,7 +1071,7 @@ class MainWindow(DeviceControls, QMainWindow):
         if readings and axis in readings and (axis == "Z" or session.paired_rpos):
             position = session.fresh_position(axis)
             if position is not None:
-                self.teach_value_input.setText(str(position))
+                self.teach_value_input.setText(axis_text(axis, position))
 
     def _active_command_client(self):
         client = self.command_client if self.transport_combo.currentData() == "TCP" else self.serial_client
@@ -959,6 +1083,8 @@ class MainWindow(DeviceControls, QMainWindow):
         for session in self.sessions.values():
             session.clear_teaching_capture()
         self._teaching_read = None
+        self._move_auto_read = None
+        self._rel_move_after_read = None
         self.current_z_position_value.setText("--")
         self._displayed_speed = None
         self._displayed_parameter = None
@@ -985,7 +1111,17 @@ class MainWindow(DeviceControls, QMainWindow):
 
     def _append_poll_log(self, message: str) -> None:
         timestamp = datetime.now().time().isoformat(timespec="milliseconds")
-        self.polling_log.appendPlainText(f"[{timestamp}] {message}")
+        line = f"[{timestamp}] {message}"
+        for name in ("전체", poll_tab(message)):   # 전체 + 명령별 탭
+            # 줄 바꿈이 없어 긴 줄(PL 응답 등)이 들어오면 Qt가 가로로 끝까지 밀어 시각이 잘린다.
+            # 사용자가 직접 가로로 옮긴 경우에만 그 위치를 지키고, 아니면 왼쪽(시각부터)에 둔다.
+            log = self.polling_logs[name]
+            bar = log.horizontalScrollBar()
+            x = bar.value()
+            if x == 0:
+                self._poll_user_hscroll.discard(name)
+            log.appendPlainText(line)
+            bar.setValue(x if name in self._poll_user_hscroll else 0)
 
     def _on_connected(self) -> None:
         self.position_actions["TCP"].cancel("재연결")
@@ -1071,10 +1207,15 @@ class MainWindow(DeviceControls, QMainWindow):
         self._save_log(self.communication_log, "vial_decapper_log", "Save communication log")
 
     def _save_polling_log(self) -> None:
-        self._save_log(self.polling_log, "vial_decapper_polling", "자동 조회 로그 저장")
+        """보고 있는 탭만 저장한다(전체 탭이면 모든 자동 조회)."""
+        name = self.polling_tabs.tabText(self.polling_tabs.currentIndex())
+        suffix = "" if name == "전체" else f"_{name}"
+        self._save_log(self.polling_tabs.currentWidget(), f"vial_decapper_polling{suffix}",
+                       f"자동 조회 로그 저장 ({name})")
 
     def _clear_communication_log(self) -> None:
         self.communication_log.clear()
 
     def _clear_polling_log(self) -> None:
-        self.polling_log.clear()
+        for log in self.polling_logs.values():
+            log.clear()

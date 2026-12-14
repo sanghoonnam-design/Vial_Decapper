@@ -7,11 +7,11 @@ from PySide6.QtWidgets import (
 )
 
 from ui.device_faults import FAULTS, fault_summary, fault_tooltip
-from .device import PHASE_LABELS, SimulatedDevice
+from .device import PHASE_LABELS, SimulatedDevice, r_turn_text, z_text
 
 
 MAX_COMMAND = 253
-POLL_COMMANDS = {"GSTATE", "GSTA", "GSENSOR", "GLR"}
+POLL_COMMANDS = {"GSTATE", "GSTA", "GSENSOR", "GLR", "GDC"}
 
 
 class SimulatorServer(QTcpServer):
@@ -241,7 +241,8 @@ class SimulatorWindow(QWidget):
             self.state_label.setText(status)
             self.state_label.setStyleSheet(f"color: {color};")
         self.position_label.setText(
-            f"Z {device.position['Z']} pulse   R {device.position['R']} pulse   "
+            f"Z {z_text(device.position['Z'])} mm ({device.position['Z']} pulse)   "
+            f"R {r_turn_text(device.position['R'])}바퀴 ({device.position['R']} pulse)   "
             f"Y {'Forward' if device.y_forward else 'Back'}")
         ran = device.lr_limit or device.lr_count or (device.busy and device.motion.phase == 16)
         limit = (device.lr_limit or "∞") if ran else "—"

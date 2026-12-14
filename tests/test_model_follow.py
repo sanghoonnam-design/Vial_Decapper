@@ -37,6 +37,8 @@ class ModelFollowTests(unittest.TestCase):
         if name == "GPOS":
             axis = command.split()[1]
             return f"GPOS {axis},{self.positions[axis]}"
+        if name == "PGET":   # PL 조회 뒤 자동으로 읽는 PL 58(CAP R 전류 %) 등
+            return f"PGET {command.split()[1]},50"
         return {"GSTATE": self.state, "GSENSOR": "GSENSOR 1,1,0,0,1,0,1,0,1",
                 "GSTA": "GSTA 0,1,1,0,E0000,1,1", "PL": None}.get(name) or f"{name} OK"
 
@@ -90,7 +92,7 @@ class ModelFollowTests(unittest.TestCase):
         self.assertIsNone(self.s.fresh_position(axis))      # Teaching·상대 이동 기준값은 그대로
 
     def test_pose_maps_sensors_grip_and_positions(self):
-        self.positions = {"Z": 7500, "R": 115200}             # 캡 옆 위치(PL 52) = 15000
+        self.positions = {"Z": 9.375, "R": 0.5}               # Z mm, R 바퀴 · 캡 옆 위치(PL 52) = 18.75 mm
         self.run_for(3)
         pose = pose_from_session(self.s)
         self.assertEqual(pose.carriage, 0.0)                   # Y Back 감지
@@ -108,11 +110,12 @@ class ModelFollowTests(unittest.TestCase):
         self.assertIn("(장비)", self.w.z_limit_preview_status.text())
         view.settle()
         before = view.grab().toImage()
-        self.positions = {"Z": 15000, "R": 57600}
+        self.positions = {"Z": 18.75, "R": 0.25}
         self.run_for(2.5)
         view.settle()
         self.assertNotEqual(before, view.grab().toImage())
-        self.assertIn("Z: 15000", self.w.live_model_label.text())
+        self.assertIn("Z: 18.75 mm", self.w.live_model_label.text())
+        self.assertIn("R: 0.25바퀴 (90°)", self.w.live_model_label.text())
         self.w.motion_tabs.setCurrentWidget(self.w.longrun_panel)
         self.w._refresh_device_controls()
         self.assertFalse(view.following)
@@ -133,6 +136,17 @@ class ModelFollowTests(unittest.TestCase):
         self.assertEqual(self.sent[-1], "HOME")
         self.assertNotIn("이전 명령의 응답", self.w.communication_log.toPlainText())
         self.assertIn("TX: HOME", self.w.communication_log.toPlainText())
+
+    def test_position_button_stays_usable_during_auto_queries(self):
+        origin = self.w.findChild(QPushButton, "axis_origin")
+        self.s.next_poll = 0
+        self.w._tick_sessions()
+        self.assertEqual(self.sent[-1], "GSTATE")            # 자동 조회 응답 대기 중
+        self.assertTrue(origin.isEnabled())
+        origin.click()
+        self.assertEqual(self.sent[-1], "GSTATE")
+        self.w._log_received((IDLE + "\r\n").encode())
+        self.assertEqual(self.sent[-1], "MOVE A Z 0")
 
 
 if __name__ == "__main__":

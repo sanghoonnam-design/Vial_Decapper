@@ -81,6 +81,67 @@ def parameter_value(text):
     return value
 
 
+# F/W 2026-11-26: Z는 mm, R 위치는 회전수(바퀴)로 주고받고 장비 안에서만 pulse로 바꾼다.
+Z_PULSE_PER_MM = 800          # F/W CDecap.h Z_PULSE_PER_MM
+R_PULSE_PER_REV = 230400      # F/W CDecap.h R_PULSE_PER_REV
+R_DECAP_STEP_PULSE = R_PULSE_PER_REV // 10   # PL/TEACH base+21은 0.1바퀴 단위만 허용
+TMC429_RANGE = 8388607        # TMC429 24비트 좌표 한계(pulse)
+AXIS_DECIMALS = {"Z": 3, "R": 4}   # GPOS/RPOS 응답 소수 자릿수(Z mm, R 바퀴)
+AXIS_UNITS = {"Z": "mm", "R": "바퀴"}
+_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+
+
+def lround(value):
+    """C lround와 같이 .5는 0에서 먼 쪽으로 반올림한다(F/W pulse 변환과 같은 규칙)."""
+    return int(math.copysign(math.floor(abs(value) + 0.5), value))
+
+
+def axis_pulse(axis, value):
+    """Z mm / R 바퀴 값을 F/W가 쓰는 가장 가까운 pulse로 바꾼다."""
+    return lround(value * (Z_PULSE_PER_MM if axis == "Z" else R_PULSE_PER_REV))
+
+
+def number_text(value, places=6):
+    """지수 표기 없이 소수 places 자리까지, 끝의 0은 생략한다. 예) 32.500 → 32.5, -0.0 → 0"""
+    text = f"{value:.{places}f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in {"-0", ""} else text
+
+
+def axis_text(axis, value):
+    """Z mm(최대 3자리) / R 바퀴(최대 4자리) 표시 문자열."""
+    return number_text(value, AXIS_DECIMALS[axis])
+
+
+def axis_value_text(axis, value):
+    """단위를 붙인 표시: '12.5 mm', '-0.0139바퀴'."""
+    unit = AXIS_UNITS[axis]
+    return f"{axis_text(axis, value)}{' ' if unit == 'mm' else ''}{unit}"
+
+
+def pulse_value_text(axis, pulse):
+    """F/W가 내부 pulse로 보내는 값(CD TARGET, 폴트 상세)을 Z mm / R 바퀴로 표시한다."""
+    return axis_value_text(axis, pulse / (Z_PULSE_PER_MM if axis == "Z" else R_PULSE_PER_REV))
+
+
+def decimal_input(text):
+    """사용자 입력(부호·소수 허용, 지수 표기 불가)을 (float 값, 명령에 넣을 문자열)로 바꾼다. 잘못되면 None."""
+    text = text.strip()
+    if not _DECIMAL.fullmatch(text):
+        return None
+    sign = "-" if text.startswith("-") else ""
+    digits = text.lstrip("+-")
+    whole, _, fraction = digits.partition(".")
+    whole = whole.lstrip("0") or "0"
+    fraction = fraction.rstrip("0")
+    wire = whole + (f".{fraction}" if fraction else "")
+    if wire == "0":
+        sign = ""
+    value = float(sign + wire)
+    return (value, sign + wire) if math.isfinite(value) else None
+
+
 def snapshot(name, text):
     if name == "PL":
         result = {}

@@ -242,16 +242,59 @@ class DeviceSessionTests(unittest.TestCase):
         s = self.session
         self.assertTrue(s.request("PL"))
         s.receive(parameter_snapshot())
-        self.assertTrue(s.target_in_range("Z", 140000))
-        self.assertTrue(s.request("PL 42,120000"))
+        self.assertTrue(s.target_in_range("Z", 175))          # Z mm(리미트 200 mm)
+        self.assertTrue(s.request("PL 42,150"))
         self.clock = 3.1
         s.tick()
         s.receive("GSTATE 0,1,0,0,0,1,E0000")
-        self.assertFalse(s.target_in_range("Z", 140000))
-        self.assertTrue(s.target_in_range("R", 1000))
+        self.assertFalse(s.target_in_range("Z", 175))
+        self.assertTrue(s.target_in_range("R", 1.5))           # R 바퀴
         self.assertTrue(s.request("PGET 42"))
-        s.receive("PGET 42,120000")
-        self.assertTrue(s.target_in_range("Z", 100000))
+        s.receive("PGET 42,150")
+        self.assertTrue(s.target_in_range("Z", 125))
+
+    def test_positions_are_parsed_as_z_mm_and_r_turns(self):
+        # F/W 2026-11-26: GPOS/RPOS는 Z mm(최대 3자리), R 바퀴(최대 4자리)
+        self.ready()
+        s = self.session
+        self.assertTrue(s.request("GPOS Z"))
+        s.receive("GPOS Z,32.625")
+        self.assertEqual(s.positions["Z"], 32.625)
+        self.assertTrue(s.request("RPOS"))
+        s.receive("RPOS 15,-0.0139")
+        self.assertEqual(s.positions, {"Z": 15, "R": -0.0139})
+        self.assertEqual(s.captured_targets, {"Z": 15, "R": -0.0139})
+
+    def test_axis_save_r_readback_compares_at_tenth_turn_resolution(self):
+        # SAVE R은 캡처 pulse를 그대로 저장하고 PGET은 0.1바퀴로 반올림해 보여준다.
+        for capture, reply, matches in (("2.4876", "2.5", True), ("-0.0139", "0.0", True),
+                                        ("2.5", "-2.5", False), ("2.4876", "2.4", False)):
+            with self.subTest(capture=capture, reply=reply):
+                self.setUp()
+                self.ready()
+                s = self.session
+                s.request("RPOS R")
+                s.receive(f"RPOS {capture}")
+                self.assertTrue(s.request("SAVE R"))
+                s.receive("SAVE OK")
+                s.receive(f"PGET 56,{reply}")
+                self.assertEqual("불일치" not in s.setting_text, matches, s.setting_text)
+                self.assertEqual(56 in s.setting_unverified, not matches)
+
+    def test_z_setting_readback_allows_firmware_pulse_rounding(self):
+        # 12.3456 mm → 9876.48 pulse → 9876 → PGET 12.345: 같은 pulse라 검증 통과
+        self.ready()
+        s = self.session
+        self.assertTrue(s.request("TEACH 51,12.3456"))
+        s.receive("TEACH OK")
+        self.assertEqual(self.sent[-1], "PGET 51")
+        s.receive("PGET 51,12.345")
+        self.assertNotIn(51, s.setting_unverified)
+        self.assertEqual(s.setting_text, "RAM 확인: 미조회 → 12.345")
+        self.assertTrue(s.request("TEACH 51,12.35"))
+        s.receive("TEACH OK")
+        s.receive("PGET 51,12.345")
+        self.assertIn("불일치", s.setting_text)
 
     def test_reload_timeout_invalidates_limits_and_requests_readback(self):
         self.ready()
@@ -261,10 +304,66 @@ class DeviceSessionTests(unittest.TestCase):
         self.assertTrue(s.request("LOAD"))
         self.clock = 3.1
         s.tick()
-        self.assertFalse(s.target_in_range("Z", 1000))
+        self.assertFalse(s.target_in_range("Z", 1.25))
         s.receive("GSTATE 0,0,0,0,0,1,E0000")
         s.tick()
         self.assertEqual(self.sent[-1], "PL")
         s.receive(parameter_snapshot())
-        self.assertTrue(s.target_in_range("Z", 1000))
+        self.assertTrue(s.target_in_range("Z", 1.25))
         self.assertEqual(s.setting_text, "장비 설정 재조회 완료")
+
+    def _tick_until_pget(self):
+        """주기 조회(GSTATE 등)에 답하면서 자동 PGET이 나갈 때까지 tick한다."""
+        s = self.session
+        for _ in range(20):
+            if s.pending and s.pending[0].startswith("PGET"):
+                return s.pending[0]
+            if s.pending:
+                name = s.pending[0].split()[0]
+                s.receive({"GSTATE": "GSTATE 0,1,0,0,0,1,E0000", "GSTA": "GSTA 0,1,1,0,E0000,",
+                           "GSENSOR": "GSENSOR 1,0,1,1,0,1,0,1,0"}.get(name, f"{name} OK"))
+            self.clock += 0.1
+            s.tick()
+        return None
+
+    def test_cap_r_current_pl58_is_read_after_pl_without_blocking_requests(self):
+        # F/W 2026-11-27: base+22(PL 58)은 PL 전체 조회에 없으므로 PGET으로 따로 읽는다
+        self.ready()
+        s = self.session
+        self.assertTrue(s.request("PL"))
+        s.receive(parameter_snapshot())
+        self.assertIsNone(s.pending)                       # PL 응답 직후에는 바로 보내지 않는다
+        self.assertEqual(s.missing_parameters(), [22])
+        self.assertEqual(self._tick_until_pget(), "PGET 57")
+        s.receive("PGET 57,50")
+        self.assertEqual(s.parameters[57], 50)
+        self.assertEqual(s.diagnostics["PL"][57], 50)      # Status PL 표·EXCEL SAVE에도 나온다
+        self.assertEqual(s.missing_parameters(), [])
+        self.assertIsNone(self._tick_until_pget())         # 다음 PL 조회 전까지 다시 읽지 않는다
+
+    def test_old_firmware_without_pl58_marks_it_unsupported_quietly(self):
+        self.ready()
+        s = self.session
+        s.request("PL")
+        s.receive(parameter_snapshot())
+        text = s.setting_text
+        self.assertEqual(self._tick_until_pget(), "PGET 57")
+        s.receive("PGET UNSUPPORTED")
+        self.assertIsNone(s.pending)
+        self.assertEqual(s.setting_text, text)             # 설정 실패 문구로 바꾸지 않는다
+        self.assertFalse(s.parameter_supported(22))
+        self.assertEqual(s.missing_parameters(), [])       # PL ROAD 등은 막지 않는다
+        self.assertIn("지원하지 않습니다", s.parameter_issue(22, 50))
+        s.request("PL")
+        s.receive(parameter_snapshot())
+        self.assertIsNone(self._tick_until_pget())         # 거절된 항목은 다시 묻지 않는다
+
+    def test_cap_r_current_pl58_accepts_integer_percent_10_to_100(self):
+        self.ready()
+        s = self.session
+        self.assertEqual(s.parameter_issue(22, 10), "")
+        self.assertEqual(s.parameter_issue(22, 100), "")
+        self.assertIn("10~100%", s.parameter_issue(22, 9))
+        self.assertIn("10~100%", s.parameter_issue(22, 101))
+        self.assertIn("정수", s.parameter_issue(22, 50.5))
+

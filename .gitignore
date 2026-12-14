@@ -13,3 +13,6 @@ htmlcov/
 # PyInstaller 빌드 산출물
 /build/
 /dist/
+
+# Longrun 실행 기록(DATA/IP_날짜_시간.txt)
+/DATA/

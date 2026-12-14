@@ -54,6 +54,8 @@ class LongrunPanelTests(unittest.TestCase):
         self.panel.set_ip(0, "192.168.0.10")
 
     def ready(self, module, extended=True):
+        # 이 파일은 GSTATE 동작 번호 기반 판정을 검사한다(앱 기본 GSTA 모드는 시뮬레이터·세션 테스트가 확인)
+        module.session.status_poll = "GSTATE"
         for reply in ("VERSION 1.0", "GSTA 0,1,1,0,E0000",
                       "SPEED 100", "PCONFIG 1,35" if extended else "PCONFIG UNSUPPORTED"):
             module.client.received.emit((reply + "\r\n").encode())

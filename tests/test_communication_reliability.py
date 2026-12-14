@@ -29,12 +29,12 @@ class CommunicationReliabilityTests(unittest.TestCase):
         w.command_client.received.emit(b"345\r")
         self.assertEqual(w.current_z_position_value.text(), "--")
         w.command_client.received.emit(b"\n")
-        self.assertEqual(w.current_z_position_value.text(), "12345")
+        self.assertEqual(w.current_z_position_value.text(), "12345 mm")
 
     def test_all_coalesced_responses_are_processed_in_order(self):
         w = self.window
         w.command_client.received.emit(b"RPOS 100\r\nRPOS -200\r\n")
-        self.assertEqual(w.current_z_position_value.text(), "-200")
+        self.assertEqual(w.current_z_position_value.text(), "-200 mm")
 
     def test_split_utf8_and_ansi_are_cleaned_after_line_assembly(self):
         w = self.window
@@ -100,7 +100,7 @@ class CommunicationReliabilityTests(unittest.TestCase):
         self.assertEqual(w.current_z_position_value.text(), "--")
         peer.write(b"345\r\nRPOS -67\r\n")
         peer.flush()
-        wait_until(lambda: w.current_z_position_value.text() == "-67")
+        wait_until(lambda: w.current_z_position_value.text() == "-67 mm")
         self.assertIn("[TCP] RX: RPOS 12345", w.communication_log.toPlainText())
 
     def test_streams_do_not_mix_or_overwrite_selected_position(self):
@@ -109,7 +109,7 @@ class CommunicationReliabilityTests(unittest.TestCase):
         w.serial_client.received.emit(b"RPOS 900\r\n")
         self.assertEqual(w.current_z_position_value.text(), "--")
         w.command_client.received.emit(b"345\r\n")
-        self.assertEqual(w.current_z_position_value.text(), "12345")
+        self.assertEqual(w.current_z_position_value.text(), "12345 mm")
         log = w.communication_log.toPlainText()
         self.assertIn("[UART] RX: RPOS 900", log)
         self.assertIn("[TCP] RX: RPOS 12345", log)
@@ -134,7 +134,7 @@ class CommunicationReliabilityTests(unittest.TestCase):
         w = self.window
         w.command_client.received.emit(b"x" * 70000)
         w.command_client.received.emit(b"RPOS 42\r\nRPOS 99\r\n")
-        self.assertEqual(w.current_z_position_value.text(), "99")
+        self.assertEqual(w.current_z_position_value.text(), "99 mm")
         self.assertIn("ERROR:", w.communication_log.toPlainText())
 
     def test_failed_or_partial_write_is_not_reported_as_sent(self):

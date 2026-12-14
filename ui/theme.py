@@ -45,7 +45,7 @@ WINDOW_STYLE = """
         color: #e4edf3;
         selection-background-color: #284e50;
     }
-    QPlainTextEdit#communication_log, QPlainTextEdit#polling_log {
+    QPlainTextEdit#communication_log, QTabWidget#polling_tabs QPlainTextEdit {
         background: #0c151d;
         color: #d2e2e9;
         font-family: 'Consolas', 'Courier New', monospace;
@@ -85,6 +85,7 @@ WINDOW_STYLE = """
         background: #234349; color: #d9fff7; border-bottom-color: #75d2c1;
     }
     QTabBar::tab:!selected:hover { background: #263e4c; }
+    QTabWidget#polling_tabs QTabBar::tab { padding: 4px 8px; }   /* 자동 조회 명령별 탭 6개가 좁은 칸에 들어가게 */
     QWidget#motion_page { background: #15232e; }
     QLabel#device_state {
         background: #13212c; color: #b9cbd6; border-left: 3px solid #66818f;

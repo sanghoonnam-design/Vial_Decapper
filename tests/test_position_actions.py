@@ -14,29 +14,44 @@ class PositionActionsTests(unittest.TestCase):
         for line in ("VERSION 1.0", "GSTA 0,1,1,0,E0000", "SPEED 100",
                      "PCONFIG 1,35", "GSTATE 0,1,0,0,0,1,E0000,7,2"):
             self.s.receive(line)
-        for offset, value in ((7, 160000), (8, 100000), (9, -160000), (10, 160000),
-                              (11, -100000), (12, 100000), (13, 1)):
+        # Z 리미트(7, 9, 10)는 mm, R 리미트(8, 11, 12)는 바퀴(F/W 2026-11-26 18:48 빌드)
+        for offset, value in ((7, 200), (8, 0.434028), (9, -200), (10, 200),
+                              (11, -0.434028), (12, 0.434028), (13, 1)):
             self.s.receive(f"PGET {35+offset},{value}")
         self.sent.clear()
         self.actions = PositionActions(self.s)
+
+    def motions(self):
+        """세션이 동작 접수 뒤 스스로 보내는 GSTATE 조회를 뺀 명령 목록."""
+        return [command for command in self.sent if command != "GSTATE"]
 
     def receive(self, line):
         self.s.receive(line)
         self.actions.tick()
 
-    def test_origin_moves_z_then_r_only_after_confirmed_completion(self):
+    def test_origin_moves_only_z(self):
         self.assertTrue(self.actions.origin())
         self.assertEqual(self.sent, ["MOVE A Z 0"])
         self.receive("MOVE OK")
         self.receive("GSTATE 1,1,0,0,11,0,E0000,8,1")
-        self.assertNotIn("MOVE A R 0", self.sent)
         self.receive("GSTATE 0,1,0,0,0,1,E0000,8,2")
-        self.assertEqual(self.sent[-1], "MOVE A R 0")
-        self.receive("MOVE OK")
-        self.receive("GSTATE 0,1,0,0,0,1,E0000,9,2")
         self.assertFalse(self.actions.active)
-        self.assertNotIn("HOME", self.sent)
-        self.assertNotIn("ORG", self.sent)
+        self.assertEqual(self.motions(), ["MOVE A Z 0"])     # R·Y·HOME·ORG는 보내지 않는다
+        self.assertEqual(self.s.operation_text, "원점 이동 · 이동 완료")
+
+    def test_position_action_pressed_during_an_auto_query_waits_for_its_reply(self):
+        for start, first in ((lambda: self.actions.origin(), "MOVE A Z 0"),
+                             (lambda: self.actions.cap(16), "PGET 51")):
+            with self.subTest(first=first):
+                self.setUp()
+                self.s.queue.append("GSTATE")
+                self.s._pump()                              # 자동 조회 응답 대기 중
+                self.assertTrue(self.actions.ready())
+                self.assertTrue(start())
+                self.assertEqual(self.sent, ["GSTATE"])
+                self.receive("GSTATE 0,1,0,0,0,1,E0000,7,2")
+                self.assertEqual(self.sent, ["GSTATE", first])
+                self.assertTrue(self.actions.active)
 
     def test_cap_moves_use_fresh_firmware_parameter_not_old_cached_value(self):
         for offset in (16, 17):
@@ -45,8 +60,8 @@ class PositionActionsTests(unittest.TestCase):
                 self.s.parameters[35+offset] = 999
                 self.assertTrue(self.actions.cap(offset))
                 self.assertEqual(self.sent, [f"PGET {35+offset}"])
-                self.receive(f"PGET {35+offset},12345")
-                self.assertEqual(self.sent[-1], "MOVE A Z 12345")
+                self.receive(f"PGET {35+offset},12.345")      # mm
+                self.assertEqual(self.sent[-1], "MOVE A Z 12.345")
 
     def test_out_of_range_or_failed_query_cannot_move(self):
         self.actions.cap(16)
@@ -60,12 +75,13 @@ class PositionActionsTests(unittest.TestCase):
 
     def test_range_issue_names_the_target_range_or_missing_limits(self):
         s = self.s
-        self.assertEqual(s.range_issue("Z", -24000), "")
-        self.assertEqual(s.range_issue("Z", 1000000),
-                         "Z 목표 1000000 pulse가 리미트 범위 -160000~160000 pulse 밖입니다.")
-        s.parameters[35+10] = -200000
+        self.assertEqual(s.range_issue("Z", -30), "")
+        self.assertEqual(s.range_issue("Z", 200.0006), "")     # 160000.48 pulse → 160000(F/W 반올림)
+        self.assertEqual(s.range_issue("Z", 1000),
+                         "Z 목표 1000 mm가 리미트 범위 -200~200 mm 밖입니다.")
+        s.parameters[35+10] = -250
         self.assertEqual(s.range_issue("Z", 0),
-                         "Z 리미트 설정이 유효하지 않습니다(기본 ±160000, 소프트 -160000~-200000 pulse).")
+                         "Z 리미트 설정이 유효하지 않습니다(기본 ±200, 소프트 -200~-250 mm).")
         del s.parameters[35+7]
         self.assertIn("Z 리미트를 아직 읽지 못했습니다(PL 42)", s.range_issue("Z", 0))
         self.assertEqual(s.range_issue("R", 0), "")
@@ -75,31 +91,42 @@ class PositionActionsTests(unittest.TestCase):
         # 저장된 R 리미트는 ±100000이지만 F/W는 회전축에 TMC429 좌표 범위만 적용한다.
         for index in (35+8, 35+11, 35+12):
             del s.parameters[index]
-        self.assertEqual(s.range_issue("R", 500000), "")
-        self.assertEqual(s.range_issue("R", -8388607), "")
-        self.assertEqual(s.range_issue("R", 8388608),
-                         "R 목표 8388608 pulse가 리미트 범위 -8388607~8388607 pulse 밖입니다.")
+        # R 목표는 회전수(바퀴): TMC429 ±8388607 pulse = ±36.4089바퀴
+        self.assertEqual(s.range_issue("R", 2.5), "")
+        self.assertEqual(s.range_issue("R", -36.4), "")
+        self.assertEqual(s.range_issue("R", 36.41),
+                         "R 목표 36.41바퀴가 리미트 범위 -36.4089~36.4089바퀴 밖입니다.")
         self.assertTrue(self.actions.origin())
-        s.parameters.update({35+8: 100000, 35+11: -100000, 35+12: 100000, 35+21: 500000,
-                             35+16: 10000})
-        self.assertEqual(s.parameter_issue(21, 500000), "")
-        self.assertEqual(s.parameter_issue(8, 1000), "")
-        self.assertEqual(s.parameter_issue(12, 2000), "")
-        self.assertEqual(s.parameter_issue(12, -200000), "음의 리미트가 양의 리미트보다 작아야 합니다.")
-        self.assertEqual(s.parameter_issue(10, 1000), "새 리미트에 이미 읽은 티칭 값이 포함되지 않습니다.")
+        s.parameters.update({35+8: 0.434028, 35+11: -0.434028, 35+12: 0.434028, 35+21: 2.5,
+                             35+16: 12.5})
+        self.assertEqual(s.parameter_issue(21, 2.5), "")
+        self.assertIn("0.1바퀴 단위", s.parameter_issue(21, 2.55))      # F/W TEACH INVALID / PL 에러
+        self.assertIn("-35~35바퀴", s.parameter_issue(21, 35.1))       # F/W RDECAP_MAX_TURNS
+        self.assertEqual(s.parameter_issue(21, -35), "")
+        self.assertEqual(s.parameter_issue(8, 30.5), "")                  # R 리미트는 바퀴(소수 허용)
+        # F/W 18:57: 반올림한 pulse로 판정. PGET 최대 표시값 36.408885(8388607.1 pulse)는 다시 보내도 된다.
+        self.assertEqual(s.parameter_issue(11, -36.408885), "")
+        self.assertIn("36.408885바퀴", s.parameter_issue(11, -36.40889))  # -8388608.5 → 좌표 범위 밖
+        self.assertEqual(s.parameter_issue(8, 50), "")                     # 공장값 11520000 pulse(32비트 상한)
+        self.assertEqual(s.range_issue("R", 36.408885), "")                # MOVE R도 반올림 후 판정
+        self.assertEqual(s.parameter_issue(12, 2), "")
+        self.assertEqual(s.parameter_issue(12, -1), "음의 리미트가 양의 리미트보다 작아야 합니다.")
+        self.assertEqual(s.parameter_issue(10, 10), "새 리미트에 이미 읽은 티칭 값이 포함되지 않습니다.")
+        self.assertEqual(s.parameter_issue(7, 150.125), "")              # Z 리미트는 mm 소수 허용
+        self.assertIn("mm", s.parameter_issue(7, 0.0001))                 # 0.08 pulse → 0
 
     def test_cancel_reason_reports_read_coordinate_and_allowed_range(self):
         reports = []
         self.actions.report = reports.append
         self.actions.cap(17)
-        self.receive("PGET 52,200000")
+        self.receive("PGET 52,250.5")
         self.assertEqual(reports[-1],
-                         "CAP SIDE · 후속 이동 취소: F/W 설정 좌표 PL 52 = 200000 pulse · "
-                         "Z 목표 200000 pulse가 리미트 범위 -160000~160000 pulse 밖입니다.")
+                         "CAP SIDE · 후속 이동 취소: F/W 설정 좌표 PL 52 = 250.5 mm · "
+                         "Z 목표 250.5 mm가 리미트 범위 -200~200 mm 밖입니다.")
         del self.s.parameters[35+9]
         self.actions.cap(17)
-        self.receive("PGET 52,1000")
-        self.assertIn("F/W 설정 좌표 PL 52 = 1000 pulse · Z 리미트를 아직 읽지 못했습니다(PL 44)",
+        self.receive("PGET 52,1.25")
+        self.assertIn("F/W 설정 좌표 PL 52 = 1.25 mm · Z 리미트를 아직 읽지 못했습니다(PL 44)",
                       reports[-1])
         self.assertFalse(any(command.startswith("MOVE") for command in self.sent))
         self.assertFalse(self.actions.origin())
@@ -206,19 +233,19 @@ class PositionButtonTests(unittest.TestCase):
         w = self.w
         w.findChild(QPushButton, "axis_cap_side").click()
         self.assertEqual(self.sent, [b"PGET 52\r\n"])
-        w._log_received(b"PGET 51,10000\r\n")
+        w._log_received(b"PGET 51,12.5\r\n")
         self.assertEqual(self.sent, [b"PGET 52\r\n"])
-        w._log_received(b"PGET 52,15000\r\n")
-        self.assertEqual(self.sent[-1], b"MOVE A Z 15000\r\n")
+        w._log_received(b"PGET 52,18.75\r\n")                 # mm
+        self.assertEqual(self.sent[-1], b"MOVE A Z 18.75\r\n")
         self.assertFalse(w.findChild(QPushButton, "axis_origin").isEnabled())
 
     def test_cap_button_log_explains_a_rejected_coordinate(self):
         from PySide6.QtWidgets import QPushButton
         w = self.w
         w.findChild(QPushButton, "axis_cap_side").click()
-        w._log_received(b"PGET 52,9000000\r\n")
+        w._log_received(b"PGET 52,9000\r\n")
         log = w.communication_log.toPlainText()
-        self.assertIn("CAP SIDE · 후속 이동 취소: F/W 설정 좌표 PL 52 = 9000000 pulse", log)
+        self.assertIn("CAP SIDE · 후속 이동 취소: F/W 설정 좌표 PL 52 = 9000 mm", log)
         self.assertIn("리미트 범위", log)
         self.assertFalse(any(command.startswith(b"MOVE") for command in self.sent))
 
@@ -234,8 +261,8 @@ class PositionButtonTests(unittest.TestCase):
         w.teach_value_input.setText(str(int(low) - 1))
         w._apply_teach()
         log = w.communication_log.toPlainText()
-        self.assertIn(f"MOVE 실행 안 함: Z 목표 {int(high) + 1} pulse가 리미트 범위", log)
-        self.assertIn(f"TEACH 적용 안 함: Z 목표 {int(low) - 1} pulse가 리미트 범위", log)
+        self.assertIn(f"MOVE 실행 안 함: Z 목표 {int(high) + 1} mm가 리미트 범위", log)
+        self.assertIn(f"TEACH 적용 안 함: Z 목표 {int(low) - 1} mm가 리미트 범위", log)
         self.assertEqual(self.sent, [])
 
     def test_caplr_lives_in_teaching_with_interval_and_toggles_like_a_switch(self):

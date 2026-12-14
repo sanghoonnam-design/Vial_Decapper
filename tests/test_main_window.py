@@ -83,11 +83,11 @@ class MainWindowTests(unittest.TestCase):
         self.addCleanup(window.close)
         self.assertEqual(
             [window.motion_tabs.tabText(i) for i in range(window.motion_tabs.count())],
-            ["Test", "Teaching", "Status", "Longrun"],
+            ["Test", "Teaching", "Status", "Longrun", "상태 조회"],
         )
         status_page = window.motion_tabs.widget(2)
         status_buttons = status_page.findChildren(QPushButton)
-        self.assertEqual([button.text() for button in status_buttons], ["SL", "CD", "PL"])
+        self.assertEqual([button.text() for button in status_buttons], ["SL", "CD", "PL", "EXCEL SAVE", "PL ROAD"])
         self.assertIsNone(window.findChild(QPushButton, "pl_apply_button"))
         self.assertIsNone(window.findChild(QPushButton, "motion_st"))
         self.assertIsNone(window.findChild(QPushButton, "motion_spd"))
@@ -152,13 +152,14 @@ class MainWindowTests(unittest.TestCase):
         window.command_client.socket.write = lambda data: payloads.append(bytes(data)) or len(data)
         ready(window)
         payloads.clear()
-        for invalid in ("--3", "+-3", "2147483648", "-2147483649", "12.5"):
+        # Z는 mm: 소수는 허용, 지수 표기·형식 오류·F/W 변환 범위(±10485.758 mm) 초과는 보내지 않는다.
+        for invalid in ("--3", "+-3", "1e3", "12.5.1", "10485.76", "-2147483649"):
             window.move_position_input.setText(invalid)
             window._send_teaching_point()
         self.assertEqual(payloads, [])
-        window.move_position_input.setText("-123")
+        window.move_position_input.setText("-12.50")
         window._send_teaching_point()
-        self.assertEqual(payloads, [b"MOVE R Z -123\r\n"])
+        self.assertEqual(payloads, [b"MOVE R Z -12.5\r\n"])
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -325,7 +326,7 @@ class MainWindowTests(unittest.TestCase):
         window = MainWindow()
         window.findChild(QComboBox, "move_mode_combo").setCurrentText("ABS")
         window.findChild(QComboBox, "move_axis_combo").setCurrentText("R")
-        window.findChild(QLineEdit, "move_position_input").setText("250")
+        window.findChild(QLineEdit, "move_position_input").setText("2.5")   # R 회전수(바퀴)
 
         sent = []
         window.command_client.is_connected = lambda: True
@@ -336,19 +337,19 @@ class MainWindowTests(unittest.TestCase):
         sent.clear()
         window._send_teaching_point()
 
-        self.assertEqual(sent, [("MOVE A R 250", True, True)])
+        self.assertEqual(sent, [("MOVE A R 2.5", True, True)])
 
-    def test_teaching_point_rejects_non_integer_position(self) -> None:
+    def test_teaching_point_rejects_malformed_position(self) -> None:
         window = MainWindow()
         window._on_connected()
-        window.findChild(QLineEdit, "move_position_input").setText("12.5")
+        window.findChild(QLineEdit, "move_position_input").setText("12.5.1")
 
         sent = []
         window.command_client.send_command = lambda *args: sent.append(args)
         window._send_teaching_point()
 
         self.assertEqual(sent, [])
-        self.assertIn("Position must be an integer.", window.communication_log.toPlainText())
+        self.assertIn("Z 위치는 mm 숫자로 입력하세요.", window.communication_log.toPlainText())
 
     def test_teaching_point_includes_rpos_readback_controls(self) -> None:
         window = MainWindow()
@@ -378,7 +379,7 @@ class MainWindowTests(unittest.TestCase):
 
         self.assertEqual(sent, [("RPOS", True, True)])
         self.assertEqual(window.current_z_position_label.text(), "Current Z Position")
-        self.assertEqual(window.current_z_position_value.text(), "12345")
+        self.assertEqual(window.current_z_position_value.text(), "12345 mm")
 
     def test_received_log_removes_terminal_echo_and_ansi_sequences(self) -> None:
         window = MainWindow()

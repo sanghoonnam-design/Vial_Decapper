@@ -80,7 +80,38 @@ class LogSplitTests(unittest.TestCase):
         self.assertEqual(polling, "")
         self.assertIn("명령 기록", command)
 
-    def test_command_area_is_split_two_to_three(self):
+    def test_polling_lines_also_go_to_their_command_tab(self):
+        self.w._clear_polling_log()
+        for message in ("[TCP] TX: GSTA\\r\\n", "[TCP] RX: GSTA 0,1,1,0,E0000,0,0", "[TCP] TX: GPOS Z\\r\\n",
+                        "[TCP] RX: GSENSOR 1,0,1,1,0,1,0,1,0", "[LR 192.168.0.10:8000] RX: GLR 1,2,0,0,1",
+                        "[TCP] RX: LRCOUNT 3", "[TCP] RX: PGET 57,50", "[TCP] RX: GSTATE 0,1,0,0,0,1,E0000,0,0"):
+            self.w._append_poll_log(message)
+        logs = {name: log.toPlainText() for name, log in self.w.polling_logs.items()}
+        tabs = self.w.polling_tabs
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
+                         ["전체", "GSTA", "GPOS", "GSENSOR", "GLR", "기타"])
+        self.assertEqual(len(logs["전체"].splitlines()), 8)                  # 전체 탭에는 모두
+        self.assertEqual(len(logs["GSTA"].splitlines()), 2)
+        self.assertNotIn("GSTATE", logs["GSTA"])                           # GSTATE는 GSTA가 아니다
+        self.assertIn("GPOS Z", logs["GPOS"])
+        self.assertIn("GSENSOR 1,0", logs["GSENSOR"])
+        self.assertIn("GLR 1,2", logs["GLR"])
+        self.assertIn("LRCOUNT 3", logs["GLR"])
+        self.assertIn("PGET 57", logs["기타"])
+        self.assertIn("GSTATE", logs["기타"])
+        # Save는 보고 있는 탭만, Clear는 모든 탭
+        tabs.setCurrentIndex(2)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "gpos.txt"
+            with patch("ui.main_window.QFileDialog.getSaveFileName", return_value=(str(path), "")):
+                self.w.findChild(QPushButton, "polling_save_button").click()
+            saved = path.read_text(encoding="utf-8")
+        self.assertIn("GPOS Z", saved)
+        self.assertNotIn("GSTA", saved)
+        self.w.findChild(QPushButton, "polling_clear_button").click()
+        self.assertFalse(any(log.toPlainText() for log in self.w.polling_logs.values()))
+
+    def test_polling_and_command_areas_are_split_evenly(self):
         self.w.resize(1200, 860)
         self.w.show()
         self.app.processEvents()
@@ -88,7 +119,7 @@ class LogSplitTests(unittest.TestCase):
         self.assertEqual([splitter.widget(i).objectName() for i in range(2)], ["polling_area", "command_area"])
         self.assertTrue(self.w.findChild(QPlainTextEdit, "polling_log").isReadOnly())
         left, right = splitter.sizes()
-        self.assertAlmostEqual(left / right, 2 / 3, delta=0.12)
+        self.assertAlmostEqual(left / right, 1, delta=0.15)   # 2026-12-03: 2:3 → 1:1
 
 
 class LongrunLogSplitTests(unittest.TestCase):
