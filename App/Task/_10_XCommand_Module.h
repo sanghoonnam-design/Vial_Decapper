@@ -26,6 +26,8 @@ void CMD_Handle_PCONFIG(const tsXParsedData *, U08);
 void CMD_Handle_GSTATE(const tsXParsedData *, U08);
 void CMD_Handle_GSENSOR(const tsXParsedData *, U08);
 void CMD_Handle_GLR(const tsXParsedData *, U08);
+void CMD_Handle_GDC(const tsXParsedData *, U08);
+void CMD_Handle_CTIGN(const tsXParsedData *, U08);
 
 typedef enum
 {
@@ -88,6 +90,7 @@ typedef enum
     RPL_SET_DECAP_R_ACC,
     RPL_SET_DECAP_R_VEL,
     RPL_SET_DECAP_R_POS,
+    RPL_SET_DECAP_CAP_R_CUR_PERCENT,    /* 58: CAP R 회전 전류 비율(PL RunCur[R] 대비 %, 2026-11-27). PL 전체 조회 목록에는 넣지 않는다 */
 
 } teRPL_SetIndex;
 

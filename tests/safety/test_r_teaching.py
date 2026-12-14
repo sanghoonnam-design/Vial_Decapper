@@ -40,7 +40,7 @@ static void RPL_GetParameter(void){}
 static void RPL_PrintHelp(void){}
 '''
 code += ns['stripped'](ns['read']('App/Task/_10_XCommand_Module.h'))
-for name in ['GetParamInt', 'GetParamFloat', 'RPL_SetParameter', 'API_AddParamFloat', 'CMD_Handle_PGET', 'CMD_Handle_TEACH', 'CMD_Handle_RPOS', 'CMD_Handle_Print_PL', 'CMD_RequestGrip', 'CMD_Handle_BGRIP', 'CMD_Handle_CGRIP']:
+for name in ['GetParamInt', 'GetParamFloat', 'RDecap_TurnsToPulse', 'RDecap_AddTurns', 'ZMm_ParamToPulse', 'ZMm_AddValue', 'RTurn_ParamToPulse', 'RTurn_AddValue', 'RPL_SetParameter', 'API_AddParamFloat', 'CMD_Handle_PGET', 'CMD_Handle_TEACH', 'CMD_Handle_RPOS', 'CMD_Handle_Print_PL', 'CMD_RequestGrip', 'CMD_Handle_BGRIP', 'CMD_Handle_CGRIP']:
     code += ns['function'](ns['module'].replace('__attribute__((unused)) ', ''), name)
 core = ns['read']('App/Task/_10_XCommand_Core.c')
 for name in ['CMD_BeginMaintenance', 'CMD_Handle_SAVEE', 'CMD_Handle_LOADE']:
@@ -119,6 +119,9 @@ int main(void){
  CHECK("explicit RPOS Z returns only Z without modifying RAM",!strcmp(response,"123") && gZCapUpPosSavePending && xPL.Decapper.ZCap_UpPos==2000);
  CMD_Handle_SAVEE(&saveZ,0);
  CHECK("explicit Z candidate saves independently",xPL.Decapper.ZCap_UpPos==123 && storedZ==123 && saves==1);
+ prepare();position[aZ]=123;position[aR]=-3200;p=args(0,0,0);CMD_Handle_RPOS(&p,0);
+ xPL.Decapper.RDecapPos=555;p=args(0,0,0);CMD_Handle_SAVEE(&p,0);
+ CHECK("bare SAVE saves all RAM like SAVE 1 and drops RPOS candidates",!strcmp(response,"OK") && saves==1 && storedR==555 && storedZ==2000 && !gZCapUpPosSavePending && !gRDecapPosSavePending);
 
  for(int sign=-1;sign<=1;sign+=2){
   prepare();position[aZ]=123;position[aR]=sign*3200;p=args(0,0,0);CMD_Handle_RPOS(&p,0);
@@ -126,8 +129,6 @@ int main(void){
   CHECK("plain RPOS returns both coordinates in Z,R order",!strcmp(response,want));
   CHECK("plain RPOS captures both signs without changing RAM",gZCapUpPosSavePending && gRDecapPosSavePending && gZCapUpPosPendingValue==123 && gRDecapPosPendingValue==sign*3200 && xPL.Decapper.ZCap_UpPos==2000 && xPL.Decapper.RDecapPos==111);
   position[aZ]=999;position[aR]=500;
-  p=args(0,0,0);CMD_Handle_SAVEE(&p,0);
-  CHECK("bare SAVE refuses to save both snapshots",!strcmp(response,"INVALID") && saves==0 && gZCapUpPosSavePending && gRDecapPosSavePending);
   p=args(2,'Z','R');CMD_Handle_SAVEE(&p,0);
   CHECK("SAVE Z,R is rejected without writing either axis",!strcmp(response,"INVALID") && saves==0 && timerStops==0);
   xPL.Decapper.RDecapPos=555;
@@ -199,10 +200,17 @@ int main(void){
  CHECK("SAVE R checks its range before accessing EEPROM",!strcmp(response,"RANGE") && saves==1 && xPL.Decapper.RDecapPos==111);
  prepare();gRDecapPosSavePending=true;gRDecapPosPendingValue=-3200;p=args(1,1,0);CMD_Handle_SAVEE(&p,0);
  CHECK("SAVE 1 ignores RPOS R candidate",storedR==111 && xPL.Decapper.RDecapPos==111 && !gRDecapPosSavePending);
- prepare();gRDecapPosSavePending=true;p=args(2,RPL_SET_DECAP_R_POS,-500);CMD_Handle_TEACH(&p,0);
- CHECK("explicit TEACH cancels stale RPOS R candidate",xPL.Decapper.RDecapPos==-500 && !gRDecapPosSavePending);
- prepare();gRDecapPosSavePending=true;p=args(2,RPL_SET_DECAP_R_POS,500);CMD_Handle_Print_PL(&p,0);
- CHECK("explicit PL cancels stale RPOS R candidate",xPL.Decapper.RDecapPos==500 && !gRDecapPosSavePending);
+ /* 2026-11-26: PL/TEACH 57은 회전수(0.1바퀴 단위)다. 2바퀴 = 460800 pulse */
+ prepare();gRDecapPosSavePending=true;p=args(2,RPL_SET_DECAP_R_POS,-2);CMD_Handle_TEACH(&p,0);
+ CHECK("explicit TEACH cancels stale RPOS R candidate",xPL.Decapper.RDecapPos==-460800 && !gRDecapPosSavePending);
+ prepare();gRDecapPosSavePending=true;p=args(2,RPL_SET_DECAP_R_POS,2);CMD_Handle_Print_PL(&p,0);
+ CHECK("explicit PL cancels stale RPOS R candidate",xPL.Decapper.RDecapPos==460800 && !gRDecapPosSavePending);
+ prepare();p=args(2,RPL_SET_DECAP_R_POS,0);p.Params[1].type=PARAM_TYPE_FLOAT;p.Params[1].value._float=2.5f;CMD_Handle_TEACH(&p,0);
+ CHECK("TEACH 57 accepts one decimal turn",!strcmp(response,"OK") && xPL.Decapper.RDecapPos==576000);
+ response[0]=0;p=args(1,RPL_SET_DECAP_R_POS,0);CMD_Handle_PGET(&p,0);
+ CHECK("PGET 57 reports turns with one decimal",strstr(response,"2.5")!=NULL);
+ prepare();p=args(2,RPL_SET_DECAP_R_POS,0);p.Params[1].type=PARAM_TYPE_FLOAT;p.Params[1].value._float=2.55f;CMD_Handle_TEACH(&p,0);
+ CHECK("TEACH 57 rejects a second decimal",!strcmp(response,"INVALID") && xPL.Decapper.RDecapPos==111);
  prepare();gRDecapPosSavePending=true;p=args(0,0,0);CMD_Handle_LOADE(&p,0);
  CHECK("successful LOAD cancels R teaching candidate",!gRDecapPosSavePending && !xSL.isHomed);
  prepare();position[aR]=765;gRDecapPosSavePending=true;CMD_Handle_HOME(&p,0);

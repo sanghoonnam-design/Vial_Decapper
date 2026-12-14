@@ -39,8 +39,12 @@ typedef enum
     ERROR_CODE_DECAP_Y_BACK_NOT_REACHED = 2861,
     ERROR_CODE_DECAP_CAP_OPEN_NOT_CONFIRMED = 2870,
     ERROR_CODE_DECAP_CAP_GRIP_SENSOR_FAULT = 2871,   /* 동작 중 Cap 그리퍼 Open/Close 동시 감지(11) */
+    ERROR_CODE_DECAP_CAP_HOLD_NOT_CONFIRMED = 2872,  /* DECAP에서 Cap 잡기 후 Open=0·Close=0(뚜껑 잡음)이 확인되지 않음(2026-12-01, STANOS·S/W와 같은 번호) */
+    ERROR_CODE_DECAP_CAP_LOST_AFTER_DECAP = 2873,    /* DECAP 후 Z 복귀 시 Cap 그리퍼가 뚜껑을 물고 있지 않음: 뚜껑이 안 풀림(R 탈조·헛돎)(2026-12-01) */
+    ERROR_CODE_DECAP_CAP_NOT_HELD_FOR_CAP = 2874,    /* CAP 시작 시 Cap 그리퍼에 뚜껑이 없음(Open=0·Close=0 아님)(2026-12-01) */
     ERROR_CODE_DECAP_BODY_HOLD_NOT_CONFIRMED = 2880,
     ERROR_CODE_DECAP_BODY_GRIP_SENSOR_FAULT = 2881,  /* 동작 중 Body 그리퍼 Open/Close 동시 감지(11) */
+    ERROR_CODE_DECAP_BODY_RELEASE_NOT_CONFIRMED = 2882, /* Y 이동 전 Body 해제 출력 후 Open=1·Close=0(열림)이 확인되지 않음(2026-12-01) */
     ERROR_CODE_DECAP_Z_HIGH_LIMIT = 2890,
     ERROR_CODE_DECAP_Z_LOW_LIMIT = 2891,
     ERROR_CODE_DECAP_Z_LIMIT_CONFLICT = 2892,

@@ -62,7 +62,7 @@ tsXCommandMapping gCoreCommandTable[] = {
     {1, "DI", /*        */ CMD_Handle_DI, /*					*/ "Get GPIO input.", /*				*/ "DI (ch 1~16)"},                         // GPIO 출력값 쓰기
 
 	{1, "LOAD", /*		*/ CMD_Handle_LOADE, /*					*/ "Read Params from EEPROM.(Ctrl+L)", /*	*/ "LOADE"}, // EEPROM 에서 읽어옴.
-	{1, "SAVE", /*      */ CMD_Handle_SAVEE, /*					*/ "Save a taught axis or all RAM parameters.", /*		*/ "SAVE Z | SAVE R | SAVE 1"},   // EEPROM 저장
+	{1, "SAVE", /*      */ CMD_Handle_SAVEE, /*					*/ "Save a taught axis or all RAM parameters.", /*		*/ "SAVE Z | SAVE R | SAVE | SAVE 1"},   // EEPROM 저장
 
 	/*===============================Vial Decapper API 이외의 Command=================================================================================================================================*/
 	//{1, "SETIP", /*     */ CMD_Handle_SetIP, /*               */ "Set IP", /*                      */ "SETIP 192,168,0,150"}, // IP 셋팅
@@ -393,15 +393,17 @@ static bool CMD_BeginMaintenance(void){
 }
 
 /**
- * @brief SAVE Z/R은 지정 축의 RPOS 좌표만 저장한다. SAVE 1은 현재 RAM 설정 전체를 저장한다.
+ * @brief SAVE Z/R은 지정 축의 RPOS 좌표만 저장한다. SAVE 1과 인자 없는 SAVE는 현재 RAM 설정 전체를 저장한다.
+ * 2026-12-01 사용자 요청: 인자 없는 SAVE도 SAVE 1과 똑같이 동작한다(이전에는 INVALID).
  */
 void CMD_Handle_SAVEE(const tsXParsedData *p, U08 comm){
-    if (p->ParamCount != 1 || p->Params[0].type != PARAM_TYPE_INT){
+    bool bare = p->ParamCount == 0;
+    if (!bare && (p->ParamCount != 1 || p->Params[0].type != PARAM_TYPE_INT)){
         XBuffer_AddString(xSendMsg, "INVALID", NO_COMMA);
         return;
     }
 
-    int selection = p->Params[0].value._int;
+    int selection = bare ? 1 : p->Params[0].value._int;
     bool saveAll = selection == 1;
     if (!saveAll && selection != 'Z' && selection != 'R'){
         XBuffer_AddString(xSendMsg, "INVALID", NO_COMMA);

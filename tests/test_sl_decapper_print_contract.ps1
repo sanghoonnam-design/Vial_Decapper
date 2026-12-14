@@ -23,6 +23,7 @@ $requiredOutput = @(
     '[ xSL.Decapper ]',
     'xSL.Decapper.isGripCap',
     'xSL.Decapper.isGripBody',
+    'xSL.Decapper.isVialDetect',
     'xSL.Decapper.Z_HL_isError',
     'xSL.Decapper.Y_FB_isError',
     'xSL.Decapper.CT_Cap_Grip_isError',

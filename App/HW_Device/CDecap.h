@@ -33,21 +33,55 @@
 #define MOTOR_SPD_XRECOV_SAFE 	40000
 #define R_MOTOR_POS				20000
 
-#define ZDECAP_ACC				300000
-#define ZDECAP_VEL				10000
+/* 공장 기본값(PL 50~57)은 25mL 실기 설정값이다(2026-11-27 사용자 제공 vial_decapper_status_xlsx.xlsx PL 시트 "25mL Vial").
+ * 25mL: Z 가속 375 mm/s², Z 속도 37.5 mm/s, UP 28.75 mm, SIDE 41.25 mm, 원위치 0 mm,
+ *       R 가속 1.3 바퀴/s², R 속도 0.65 바퀴/s, DECAP 1.7바퀴(CAP 2.7바퀴).
+ * PL 36~49(전류·분해능·리미트)는 같은 표 값과 이미 같다. 이전(2026-11-26) 값: UP 31.25, SIDE 42.5, R 1.302083/0.651042, DECAP 1.5바퀴.
+ * 기존 장비의 EEPROM 값은 바뀌지 않고, LOAD 기본값/공장 초기화·EEPROM 무효 때만 이 값이 쓰인다. */
+#define ZDECAP_ACC				300000	/* 375 mm/s² × 800 */
+#define ZDECAP_VEL				30000	/* 37.5 mm/s × 800 (이전 10000) */
 
 //TEST 하여 수정
-/* 2026-11-20: Z 좌표는 아래로 갈수록 +(Z_COORD_SIGN 참고). 기존 -12000/-24000과 같은 실제 위치다. */
-#define ZCAP_CAP_UP_POS				14000
-#define ZCAP_CAP_SIDE_POS			28000
+/* 2026-11-20: Z 좌표는 아래로 갈수록 +(Z_COORD_SIGN 참고). */
+#define ZCAP_CAP_UP_POS				23000	/* 28.75 mm × 800 (이전 25000) */
+#define ZCAP_CAP_SIDE_POS			33000	/* 41.25 mm × 800 (이전 34000) */
 #define ZCAP_ORIGIN_POSITION	0
 
-#define RDECAP_ACC				300000
-#define RDECAP_VEL				100000 /* 2026-11-20: 4바퀴(921600) 기준 이동 약 9.9초, 모터 약 900 rpm(1바퀴 230400) */
+#define RDECAP_ACC				299520	/* 1.3 바퀴/s² × 230400 (이전 300000) */
+/* R 속도 0.65 바퀴/s × 230400 = 149760 pulse/s(25mL, 이전 150000). DECAP 1.7바퀴 약 3.1초, CAP 2.7바퀴 약 4.7초.
+ * Z는 CDecap_SyncZWithR()가 이 R 시간에 맞춰 계산한다(PL 51 Z 속도는 상한). */
+#define RDECAP_VEL				149760
 /* 2026-11-20 실측(사용자): R 출력축 1바퀴 = 230400 pulse(6400 × 36, 32 마이크로스텝 기준).
  * MM2PULSE_R(115200)은 16 마이크로스텝 가정이라 1바퀴 값으로 쓰지 않는다. */
 #define R_PULSE_PER_REV			(230400)
-#define RDECAP_POS				(R_PULSE_PER_REV * 5) /* CAP Up↔Side 동안 5바퀴 = 1152000 (공장 기본값, 실기 값은 PL 57) */
+/* Z축 1 mm당 pulse(2026-11-26 사용자 제공 실기 값). 명령(PL/TEACH/PGET/MOVE/GPOS/RPOS)의 Z 값은 mm로 주고받고
+ * 펌웨어 내부(xPL·EEPROM·모션)는 pulse 그대로다(_10_XCommand_Module.c ZMm_*). 아래 MM2PULSE_Z(3200)는 옛 값이지만
+ * Z 리밋 기본값·HOME 후퇴 최대 거리에 쓰이므로 동작을 바꾸지 않도록 그대로 둔다. */
+#define Z_PULSE_PER_MM			(800)
+/* CAP의 R 회전(뚜껑 조이기) 구간에서만 쓰는 R 구동 전류 비율(PL RunCur[R] 대비 %). 2026-11-27 사용자 요청.
+ * 다 잠긴 뒤 남은 회전에서 몸통 그리퍼가 미끄러져 바이알이 긁히므로, 조이는 구간만 토크를 낮춰 R 모터가 먼저 미끄러지게 한다.
+ * DECAP(풀기)·HOME·수동 MOVE·CAP의 다른 단계는 PL RunCur[R] 그대로다(2026-11-25의 DECAP 1.2 올림은 이때 없앴다).
+ * 경과: STANOS와 같은 고정 0.5(CS 9) → 30% → 50% + PL 58로 명령 변경 가능(모두 2026-11-27 사용자 요청, STANOS는 0.5 그대로).
+ * PL 58(`PL 58,50` / `PGET 58`, 정수 %, CAP_R_CUR_PERCENT_MIN~MAX)로 바꾸며 값은 xPL.Decapper.ForDebug[PL_DEBUG_CAP_R_CUR_PERCENT]에 둔다.
+ * 쓰지 않던 예비 칸이라 EEPROM 구조·크기·CRC 범위가 바뀌지 않는다(기존 장비 설정·IP 유지). 기존 장비는 이 칸이 0이므로
+ * 범위 밖 값은 CAP_R_CUR_PERCENT_DEFAULT로 동작한다(CAP_R_CUR_PERCENT_OF). 저장은 다른 PL처럼 SAVE 1.
+ * 50%: PL 0.9 × 0.5 = 0.45 → CS 8(Drive_SetCurrent: floor(0.45/1.7×31)) → (8+1)/(16+1) ≈ 53% 전류·토크, 약 0.34 A RMS(1.7 A 피크 범위).
+ * 너무 낮으면 덜 잠기거나 R이 탈조할 수 있다 → 실기에서 체결 상태(풀림 토크)를 확인하고 PL 58을 조정한다. */
+#define CAP_R_CUR_PERCENT_DEFAULT	(50)
+#define CAP_R_CUR_PERCENT_MIN		(10)
+#define CAP_R_CUR_PERCENT_MAX		(100)
+#define PL_DEBUG_CAP_R_CUR_PERCENT	(0)		/* xPL.Decapper.ForDebug[] 안의 위치 */
+/* PL(tsXPL_Decapper *)에서 CAP R 전류 비율을 읽는다. 범위 밖(기존 EEPROM의 0 포함)이면 기본값. */
+#define CAP_R_CUR_PERCENT_OF(pl)	((((pl)->ForDebug[PL_DEBUG_CAP_R_CUR_PERCENT] >= CAP_R_CUR_PERCENT_MIN) && \
+									  ((pl)->ForDebug[PL_DEBUG_CAP_R_CUR_PERCENT] <= CAP_R_CUR_PERCENT_MAX)) ? \
+									 (pl)->ForDebug[PL_DEBUG_CAP_R_CUR_PERCENT] : CAP_R_CUR_PERCENT_DEFAULT)
+#define RDECAP_POS				(R_PULSE_PER_REV * 17 / 10) /* DECAP 1.7바퀴 = 391680 (25mL 공장 기본값, 실기 값은 PL 57). 2026-11-27 1.5바퀴에서 변경, 정수식 유지 */
+/* CAP(조이기)은 DECAP 회전수(PL 57)보다 이만큼 더 돈다(2026-11-26 사용자 요청: 예 PL 57 = 4바퀴 → DECAP 4바퀴, CAP 5바퀴).
+ * 회전 시작 직전에 R 좌표를 DECAP은 0, CAP은 RDecapPos + 1바퀴(RDecapPos와 같은 부호, 0이면 +)로 다시 잡고
+ * 각각 RDecapPos, 0까지 돌린다(CDecap_PrepareRRotation). */
+#define CAP_EXTRA_R_PULSE		(R_PULSE_PER_REV)
+/* PL/TEACH 57 최대 회전수(바퀴). CAP은 +1바퀴(36바퀴 = 8294400 pulse)라 TMC429 24비트(±8388607)에 들어간다. 2026-11-26 사용자 지정. */
+#define RDECAP_MAX_TURNS		(35)
 
 #define MOTOR_SPD_HOME_FAST (20000) // 모터 속도 빠르게
 #define MOTOR_SPD_HOME_SLOW (3000)  // 모터 속도 느리게
@@ -115,11 +149,18 @@
 
 /* 공압 대기 시간. 단위는 ms이며 실제 제어 주기(10ms) 단위로 올림한다. */
 #define BODY_GRIP_WAIT_MS        (1000U)
-/* 자동 DECAP/CAP/LR에서 Y Back 센서가 감지된 뒤 Body를 잡기 전까지 기다리는 시간(ms). 2026-11-19 사용자 요청. */
-#define Y_BACK_SETTLE_MS         (1000U)
+/* Z 복귀 뒤 Body 해제가 끝난 다음(Open=1·Close=0 확인, BODY_GRIP_WAIT_MS + GRIP_SENSOR_TIMEOUT_MS 안에 안 되면 E2882, 2026-12-01) Y Forward 전까지 더 기다리는 시간(ms).
+ * 2026-11-25 사용자 요청: CAP 뒤 뚜껑이 Z 천장에 눌려 붙는 경우가 있어 Body는 Z가 끝날 때까지 잡고 있다가 풀고,
+ * 공압이 느릴 수 있으니 2초 더 기다린 뒤 Y를 보낸다. CAP/DECAP 끝, HOME, ORG에 공통 적용.
+ * 2026-12-04 사용자 요청: 공압 동작이 일정하지 않아 1초 → 2초. */
+#define BODY_RELEASE_Y_DELAY_MS  (2000U)
+/* 자동 DECAP/CAP/LR에서 Y Back 센서가 감지된 뒤 Body를 잡기 전까지 기다리는 시간(ms). 2026-11-19 사용자 요청.
+ * 2026-12-04 사용자 요청: Y가 아직 당겨오는 중에 Body가 잡는 현상이 있어 1초 → 2초. */
+#define Y_BACK_SETTLE_MS         (2000U)
 #define CAP_GRIP_WAIT_MS         (1000U)
 #define CAP_UNGRIP_WAIT_MS       (1000U)
-/* HOME 시작 시 Cap·Body 해제 출력 후 Z를 움직이기 전까지 기다리는 시간(ms). 2026-11-20 사용자 요청. */
+/* HOME 시작 시 Cap 해제 출력 후 Z를 움직이기 전까지 기다리는 시간(ms). 2026-11-20 사용자 요청.
+ * 2026-11-25부터 Body는 여기서 풀지 않고 Z 완료 후 푼다(BODY_RELEASE_Y_DELAY_MS 참고). */
 #define HOME_GRIP_RELEASE_WAIT_MS (1500U)
 /* CAP에서 Z가 Up 위치에 도착한 뒤 R 회전·Z 하강을 시작하기 전 멈추는 시간(ms). */
 #define CAP_UP_DWELL_MS          (1000U)
@@ -129,6 +170,10 @@
  * Y Forward 센서는 실린더 끝 직전에 켜질 수 있어 바이알이 CT 앞에 자리 잡기 전에 읽히는 경우가 있었다.
  * 감지되면 바로 진행하고, 이 시간 동안 끝내 미감지면 E2820으로 정지한다(대기 중 모터·공압 출력 변화 없음). */
 #define CT_DETECT_WAIT_MS        (3000U)
+/* LR CT(바이알 감지) 무시 모드(CTIGN 명령). 2026-12-04 빌드 스위치(CT_DETECT_IGNORE_TEST)로 시험한 것을
+ * 2026-12-07 사용자 요청으로 실행 중 켜고 끄는 모드로 바꿨다(PC S/W Longrun 탭 체크박스).
+ * 켜면 LR 각 절반 시작에서 CT_DETECT_WAIT_MS 뒤에도 미감지여도 E2820 없이 진행하고 미감지 횟수만 센다(GDC).
+ * 전원을 켜면 항상 꺼져 있고(RAM), 단독 DECAP/CAP에는 적용하지 않는다(미감지면 원래대로 동작 없이 종료). */
 /* 그리퍼 Open/Close가 동시에 감지(11)된 상태가 이 시간 이상 이어지면 대기 중에도 E2871/E2881로 오류 정지한다(순간 노이즈 무시). */
 #define GRIP_SENSOR_FAULT_MS     (50U)
 /* 최소 대기 후 센서 완료를 추가로 기다리는 제한 시간이다. */
@@ -156,19 +201,20 @@
 #define CLR_DONE(idx) (sDoneFlags &= ~(1UL << (idx)))
 
 /*Sensor Parameter*/
-/* 일반 Vial Decapper 배선(STANOS 과제와 다른 것은 핀맵뿐이다). Z/Y/그리퍼가 0~7번, 바이알 감지가 8번.
- * Z 센서 이름은 STANOS 코드와 같은 의미를 쓴다(2026-11-20): H = Z+ = 아래쪽 리미트, L = Z− = 위쪽 리미트 = HOME 센서.
- * 기존 Vial 배선은 위쪽(HOME) 센서가 0번, 아래쪽이 1번이었으므로 L = 0, H = 1로 둔다.
- * 2026-11-24 STANOS 펌웨어를 그대로 가져오며 핀맵만 Vial 값으로 유지(실기 미확인, Vial 핀맵은 사용자가 추후 제공). */
-#define Z_L_SENSOR_PIN                 (0U)   /* Z− : 위쪽 리미트 = HOME 센서 */
-#define Z_H_SENSOR_PIN                 (1U)   /* Z+ : 아래쪽 리미트 */
-#define Y_F_SENSOR_PIN                 (2U)
-#define Y_B_SENSOR_PIN                 (3U)
-#define CT_CAP_GRIP_OPEN_SENSOR_PIN    (4U)
-#define CT_CAP_GRIP_CLOSE_SENSOR_PIN   (5U)
-#define CT_BODY_GRIP_OPEN_SENSOR_PIN   (6U)
-#define CT_BODY_GRIP_CLOSE_SENSOR_PIN  (7U)
-#define CT_DETECT_OPEN_SENSOR_PIN      (8U)
+/* 일반 Vial Decapper 입력 배선(2026-11-25 사용자 확인): STANOS 배선에서 바이알 감지(STANOS 0번)만 8번으로 옮기고
+ * 나머지는 한 칸씩 앞으로 당긴 것이다(STANOS 핀 번호 − 1). 그 밖의 입력 배선·극성은 STANOS와 같다.
+ * Z 센서 이름은 STANOS 코드와 같은 의미를 쓴다: H = Z+ = 아래쪽 리미트, L = Z− = 위쪽 리미트 = HOME 센서.
+ * 그리퍼 Open/Close 핀 순서와 CDecap_Sensor_Update()의 논리 반전도 STANOS와 같다(Close가 앞 번호).
+ * 그리퍼 출력(AIR_CT_*)은 STANOS와 다르다(아래 출력 블록). 실기 미확인. */
+#define Z_H_SENSOR_PIN                 (0U)   /* Z+ : 아래쪽 리미트 (STANOS 1) */
+#define Z_L_SENSOR_PIN                 (1U)   /* Z− : 위쪽 리미트 = HOME 센서 (STANOS 2) */
+#define Y_F_SENSOR_PIN                 (2U)   /* STANOS 3 */
+#define Y_B_SENSOR_PIN                 (3U)   /* STANOS 4 */
+#define CT_CAP_GRIP_CLOSE_SENSOR_PIN   (4U)   /* STANOS 5 */
+#define CT_CAP_GRIP_OPEN_SENSOR_PIN    (5U)   /* STANOS 6 */
+#define CT_BODY_GRIP_CLOSE_SENSOR_PIN  (6U)   /* STANOS 7 */
+#define CT_BODY_GRIP_OPEN_SENSOR_PIN   (7U)   /* STANOS 8 */
+#define CT_DETECT_OPEN_SENSOR_PIN      (8U)   /* STANOS 0 */
 
 /* 센서 감지 레벨: IO 확장칩 raw 입력이 이 값이면 "감지"로 본다. CDecap_Sensor_Update()가 raw를 내부 논리값으로 바꾸며
  * 내부(xSL, GSENSOR) 규칙은 그대로다: Z/Y 리미트는 0 = 감지, 그리퍼 Open/Close·CT는 1 = 감지. raw 값은 DI 명령으로 본다.
@@ -185,11 +231,11 @@
 #define Y_PIN_B_CONTROLLER		(1)
 
 /* CT 공압 그리퍼 출력 (DO 채널 번호 = 비트 번호 + 1)
- * 일반 Vial Decapper 배선: Cap = 비트 2/3, Body = 비트 6/7 (STANOS 과제는 Body 2/3, Cap 4/5). */
+ * 일반 Vial Decapper 배선: Cap = 비트 2/3, Body = 비트 4/5 (2026-11-25 사용자 수정, 이전 6/7. STANOS 과제는 Body 2/3, Cap 4/5). */
 #define AIR_CT_CAP_GRIP_PIN      (2) // DO3: GRIP
 #define AIR_CT_CAP_UNGRIP_PIN    (3) // DO4: UNGRIP
-#define AIR_CT_BODY_GRIP_PIN     (6) // DO7: GRIP
-#define AIR_CT_BODY_UNGRIP_PIN   (7) // DO8: UNGRIP
+#define AIR_CT_BODY_GRIP_PIN     (4) // DO5: GRIP
+#define AIR_CT_BODY_UNGRIP_PIN   (5) // DO6: UNGRIP
 
 typedef void (*FSM_Handler)(void);
 
@@ -283,7 +329,8 @@ typedef enum{
 	CDECAP_HOMING_BODY_RELEASE,	/* 15: Y 전진 전 Body 해제 대기(GERD 번호 호환을 위해 뒤에 추가) */
 	CDECAP_HOMING_OFFSET_MOVE,	/* 16: High 감지 위치에서 Z_HOME_OFFSET_PULSE 만큼 물러나는 이동 발행 */
 	CDECAP_HOMING_OFFSET_WAIT,	/* 17: 물러남 완료와 High 해제 확인 */
-	CDECAP_HOMING_GRIP_RELEASE,	/* 18: Z 이동 전 Cap·Body 해제 후 HOME_GRIP_RELEASE_WAIT_MS 대기 */
+	CDECAP_HOMING_GRIP_RELEASE,	/* 18: Z 이동 전 Cap 해제 후 HOME_GRIP_RELEASE_WAIT_MS 대기(2026-11-25부터 Body는 Z 완료 후에 푼다) */
+	CDECAP_HOMING_BODY_RELEASE_SETTLE,	/* 19: Body 해제 완료 후 Y 전진 전 BODY_RELEASE_Y_DELAY_MS 대기 */
 }CDecap_HomingStep_t;
 
 typedef struct{
@@ -368,7 +415,8 @@ typedef struct{
 typedef struct{
 
     bool isGripCap;  // Cap Open/Close 입력이 모두 0이면 보유
-    bool isGripBody; // Forward에서 마지막으로 확인한 Vial 유무
+    bool isGripBody;   // Body Open/Close 입력이 모두 0이면 보유(2026-12-03, 이전에는 Vial 유무였음)
+    bool isVialDetect; // Forward에서 마지막으로 확인한 Vial(CT) 유무(2026-12-03, 이전 isGripBody)
 
     unsigned char Z_HL_isError;
     unsigned char Y_FB_isError;
@@ -424,7 +472,8 @@ typedef enum{
 	Recovery_Y,
 	Recovery_COMPLETE,
 	Recovery__DONE,
-	Recovery_Body_Release   /* 5: Z 복귀 후 Body 해제 → Y 전진 전 대기(GERD 번호 호환을 위해 뒤에 추가) */
+	Recovery_Body_Release,  /* 5: Z 복귀 후 Body 해제 → Y 전진 전 대기(GERD 번호 호환을 위해 뒤에 추가) */
+	Recovery_Body_Release_Settle /* 6: Body 해제 완료 후 Y 전진 전 BODY_RELEASE_Y_DELAY_MS 대기 */
 } Recovery_Step_t;
 
 typedef enum{
@@ -451,6 +500,7 @@ typedef enum{
 	CDecapping_Body_PreRelease,   /* 14: 시작 시 Body 해제 확인 → Y 후진 전 대기(오류로 잡힌 채 남은 경우) */
 	CDecapping_Cap_UpWait,        /* 15: CAP에서 Z Up 위치 도착 후 회전·하강 전 대기(CAP_UP_DWELL_MS) */
 	CDecapping_Y_Back_Settle,     /* 16: Y Back 센서 감지 후 Body 잡기 전 대기(Y_BACK_SETTLE_MS) */
+	CDecapping_Body_Release_Settle, /* 17: 작업 후 Body 해제 완료 → Y 전진 전 대기(BODY_RELEASE_Y_DELAY_MS) */
 
 } CDecapping_Statmachin_state;
 
@@ -617,4 +667,12 @@ bool CDecap_TryLongRun(U32 limit);
 bool CDecap_TakeLongRunReport(U32 *count);
 U32 CDecap_GetOperationId(void);
 int CDecap_GetOperationResult(void);
+/** @brief 자동 DECAP/CAP 시작 시 CT 미감지 횟수와 확인 횟수(전원 켜진 뒤 또는 GDC 0 이후). GDC 명령용. */
+void CDecap_GetCtDetectStats(U32 *missCount, U32 *checkCount);
+/** @brief CT 미감지·확인 횟수를 0으로 지운다. */
+void CDecap_ResetCtDetectStats(void);
+/** @brief LR CT 무시 모드를 켜거나 끈다(CTIGN). 다음 LR 절반 시작부터 적용된다. */
+void CDecap_SetCtIgnore(bool enable);
+/** @brief LR CT 무시 모드 상태. */
+bool CDecap_GetCtIgnore(void);
 #endif /* APP_HW_DEVICE_CDCAP_H_ */

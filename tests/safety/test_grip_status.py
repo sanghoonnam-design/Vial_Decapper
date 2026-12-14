@@ -18,6 +18,7 @@ code += ns['function'](ns['module'], 'CMD_Handle_GSTA')
 header = ns['read']('App/HW_Device/CDecap.h')
 code += '\n#define GripCap '+('isGripCap' if 'isGripCap' in header else 'Cap_is')+'\n'
 code += '\n#define GripBody '+('isGripBody' if 'isGripBody' in header else 'Body_is')+'\n'
+code += '\n#define VialDetect isVialDetect\n'   # 2026-12-03: 이전 isGripBody(Forward CT)
 code += r'''
 static int failures;
 #define CHECK(label,expr) do{if(expr)puts("PASS " label);else{puts("FAIL " label);failures++;}}while(0)
@@ -27,28 +28,41 @@ static void sample(unsigned forward, unsigned back, unsigned ct, unsigned cap_op
     CDecap_Sensor_Update();
     CDecapping_CheckSensorValidity();
 }
+/* Body Open(bit 6)/Close(bit 7)만 바꿔 다시 읽는다. */
+static void body(unsigned body_open, unsigned body_close){
+    inputs = (inputs & ~(3u<<6)) | (body_open<<6) | (body_close<<7);
+    CDecap_Sensor_Update();
+    CDecapping_CheckSensorValidity();
+}
 int main(void){
     tsXParsedData p = {0};
     sample(1,0,1,1,0);
-    CHECK("initial Back CT does not establish vial presence", !xSL.Decapper.GripBody);
+    CHECK("initial Back CT does not establish vial presence", !xSL.Decapper.VialDetect);
     sample(0,1,1,0,0);
-    CHECK("Forward CT establishes vial presence even with Body Open", xSL.Decapper.GripBody);
+    CHECK("Forward CT establishes vial presence even with Body Open", xSL.Decapper.VialDetect);
     CHECK("Cap Open/Close both off reports cap held", xSL.Decapper.GripCap);
     xSL.isEnable=1; xSL.isHomed=1;
     CMD_Handle_GSTA(&p,0);
-    CHECK("GSTA preserves first five fields and appends cap/body", !strcmp(response,"0,1,1,0,E0000,1,1"));
+    CHECK("GSTA preserves first five fields and appends cap/body/vial", !strcmp(response,"0,1,1,0,E0000,1,0,1"));
     sample(1,1,0,0,1);
-    CHECK("moving away preserves vial detection despite CT off", xSL.Decapper.GripBody);
+    CHECK("moving away preserves vial detection despite CT off", xSL.Decapper.VialDetect);
     CHECK("Cap Close on clears cap held", !xSL.Decapper.GripCap);
     sample(1,0,0,1,0);
-    CHECK("Back CT off preserves vial detection", xSL.Decapper.GripBody);
+    CHECK("Back CT off preserves vial detection", xSL.Decapper.VialDetect);
     sample(0,0,0,1,1);
-    CHECK("contradictory Y inputs preserve last vial reading", xSL.Decapper.GripBody);
+    CHECK("contradictory Y inputs preserve last vial reading", xSL.Decapper.VialDetect);
     CHECK("existing Cap input contradiction still latches fault flag", xSL.Decapper.CT_Cap_Grip_isError);
     sample(0,1,0,1,0);
-    CHECK("Forward with CT off clears vial presence", !xSL.Decapper.GripBody);
+    CHECK("Forward with CT off clears vial presence", !xSL.Decapper.VialDetect);
     response[0]=0; CMD_Handle_GSTA(&p,0);
-    CHECK("GSTA publishes both flags cleared", !strcmp(response,"0,1,1,0,E0000,0,0"));
+    CHECK("GSTA publishes both flags cleared", !strcmp(response,"0,1,1,0,E0000,0,0,0"));
+    CHECK("Body Open on is not body held", !xSL.Decapper.GripBody);
+    body(0,0);
+    CHECK("Body Open/Close both off reports body held", xSL.Decapper.GripBody);
+    body(0,1);
+    CHECK("Body Close on (closed empty) is not body held", !xSL.Decapper.GripBody);
+    body(0,0); response[0]=0; CMD_Handle_GSTA(&p,0);
+    CHECK("GSTA field 7 is body held, field 8 vial", !strcmp(response,"0,1,1,0,E0000,0,1,0"));
     return failures?1:0;
 }
 '''

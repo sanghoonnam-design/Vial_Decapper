@@ -124,6 +124,9 @@ void SystemDB_PL_Init_Factory(tsXParameterList *pl) {
 	pl->Decapper.RDecapVel = RDECAP_VEL;
 	pl->Decapper.RDecapPos = RDECAP_POS;
 
+	/* CAP R 회전 전류 비율(%, PL 58). 예비 칸 ForDebug를 쓴다(CDecap.h CAP_R_CUR_PERCENT_DEFAULT 참고, 2026-11-27) */
+	pl->Decapper.ForDebug[PL_DEBUG_CAP_R_CUR_PERCENT] = CAP_R_CUR_PERCENT_DEFAULT;
+
     // ────────────────────────────────────────────────────────────────
     /** @note USER CODE - END                                       **/
     // ──────

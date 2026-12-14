@@ -49,6 +49,13 @@ static volatile bool sMaintenance = false;
 static U32 sLongRunLimit = 0U; /* zero retains legacy unlimited LR */
 static bool sLongRunInterval;  /* LR 절반 사이 LR_INTERVAL_MS 대기 중 */
 static bool sLongRunCtWait;    /* LR 절반 시작 시 CT 감지 대기 중(CT_DETECT_WAIT_MS) */
+/* 자동 DECAP/CAP 시작 시 CT 확인 횟수와 그중 미감지 횟수(2026-12-04 시험, GDC). 제어 태스크만 증가, RAM 전용. */
+static volatile U32 sCtCheckCount;
+static volatile U32 sCtMissCount;
+/* LR CT 무시 모드(2026-12-07, CTIGN). 명령 태스크가 쓰고 제어 태스크가 LR 절반 시작 때 읽는다. 전원 켜면 꺼짐. */
+static volatile bool sCtIgnore = false;
+/* 무시 모드에서 CT 대기 뒤에도 미감지일 때 이번 LR 절반 시작만 통과시키는 1회 플래그(CDecap_CheckCtDetect가 소비) */
+static bool sCtBypassOnce;
 /* LR 사이클 완료 알림: 제어 태스크가 기록하고 네트워크 태스크가 CDecap_TakeLongRunReport()로 가져간다. */
 static volatile U32 sLongRunReportCount;
 static volatile bool sLongRunReportPending;
@@ -65,6 +72,8 @@ static U32 sMoveTimeoutMs[STEP_CH_MAX];
 static bool sResuming; /* RESUME 재발행 중에는 정지 전 허용 시간을 줄이지 않는다. */
 /* 대기/일시정지에 들어온 뒤 해당 축을 유지 전류로 내렸는지. 정지·종료·PAUSE 시점과 동작 중에 지운다. */
 static bool sHoldApplied[STEP_CH_MAX];
+/* CAP R 회전 구간 동안 R 전류를 PL RunCur[R]의 PL 58 %(CAP_R_CUR_PERCENT_OF, 기본 50%)로 바꿔 둔 상태인지(2026-11-27, 이전 DECAP 올림 대체). 회전 완료 또는 대기 진입 시 PL 값으로 되돌린다. */
+static bool sRotateRCurrent;
 
 static bool CDecap_IsMoveComplete(U08 ch);
 static bool CDecap_HasReachedTarget(U08 ch);
@@ -200,6 +209,7 @@ void CDecap_Init(void){
 
 		TMC429_SetPosition(ch, 0); /* HOMING에서 기준 위치를 다시 설정한다. */
 	}
+	sRotateRCurrent = false; /* 위에서 PL RunCur로 다시 설정했다 */
 	/* 공압 그리퍼 초기 상태 */
 	Air_CTBody_Gripper(CT_GRIP_RELEASE);
 	Air_CTCap_Gripper(CT_GRIP_RELEASE);
@@ -246,7 +256,7 @@ void YZ_Motor_Status_Update(void){
 /* 센서 진단 */
 /**
  * @brief 그리퍼 보유 상태를 갱신하고 센서 조합의 이상을 오류 플래그에 누적한다.
- * Cap은 Open/Close가 모두 0이면 보유로 판단한다. Vial은 Forward에서만 확인한다.
+ * Cap·Body는 Open/Close가 모두 0이면 보유로 판단한다. Vial(isVialDetect)은 Forward에서만 확인한다.
  * Z/Y 리미트가 모두 0이거나 그리퍼 Open/Close가 모두 1이면 해당 오류를 설정한다.
  * 정상 입력으로 돌아와도 자동 해제하지 않는다. 이 센서 오류를 정지에 연결하는 FSM 인터록은 현재 주석 처리되어 있다.
  */
@@ -254,10 +264,14 @@ void CDecapping_CheckSensorValidity(void){
 	// Open/Close 센서가 모두 꺼져 있으면 Cap을 보유한 상태다.
 	xSL.Decapper.isGripCap = !xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Open
 			&& !xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Close;
+	/* Body도 Cap과 같은 규칙: Open/Close 센서가 모두 꺼져 있으면 바디(바이알)를 잡은 상태다(2026-12-03 사용자 요청).
+	 * 이전 isGripBody(Forward에서 본 CT 감지)는 isVialDetect로 옮겼다. */
+	xSL.Decapper.isGripBody = !xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open
+			&& !xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Close;
 
 	// Forward에서만 Vial을 확인한다. 이동 중이나 Back에서는 마지막 판정을 유지한다.
 	if (!xSL.CDecapping_Sensor.Y_F_Limit_Sensor && xSL.CDecapping_Sensor.Y_B_Limit_Sensor){
-		xSL.Decapper.isGripBody = (xSL.CDecapping_Sensor.CT_Detect_Sensor == 1U);
+		xSL.Decapper.isVialDetect = (xSL.CDecapping_Sensor.CT_Detect_Sensor == 1U);
 	}
 
 	//Z_limit Sensor가 둘다 꺼지는 경우 기기 문제
@@ -356,8 +370,8 @@ S32 CDecap_GetAxisPosition(U08 axis){
  */
 static void Air_Y_Forward(void){
 	PauseContext.yDirection = PAUSE_Y_FORWARD;
-	IOEXP_WriteIObit(Y_PIN_F_CONTROLLER, ON);
-	IOEXP_WriteIObit(Y_PIN_B_CONTROLLER, OFF);
+	IOEXP_WriteIObit(Y_PIN_F_CONTROLLER, OFF);
+	IOEXP_WriteIObit(Y_PIN_B_CONTROLLER, ON);
 }
 /* 공압 Y축을 Back 방향으로 구동한다. */
 /**
@@ -366,8 +380,8 @@ static void Air_Y_Forward(void){
  */
 static void Air_Y_Back(void){
 	PauseContext.yDirection = PAUSE_Y_BACK;
-	IOEXP_WriteIObit(Y_PIN_F_CONTROLLER, OFF);
-	IOEXP_WriteIObit(Y_PIN_B_CONTROLLER, ON);
+	IOEXP_WriteIObit(Y_PIN_F_CONTROLLER, ON);
+	IOEXP_WriteIObit(Y_PIN_B_CONTROLLER, OFF);
 }
 /* Y축 출력만 정지한다. PAUSE 중에는 저장된 방향을 유지한다. */
 /**
@@ -528,16 +542,64 @@ static bool CDecap_WaitForGripper(U08 index, U32 minimumMs, bool sensorReady){
     if (sensorReady) return true;
     if (elapsed - minimumTicks >= MS_TO_TICKS(GRIP_SENSOR_TIMEOUT_MS)){
         bool body = index == SUB_BODY_GRIP_WAIT;
+        /* SUB_CAPPING은 DECAP의 Cap 잡기 확인(2026-12-01 사용자 요청, STANOS와 같음): 뚜껑을 잡으면 Open=0·Close=0, 못 잡으면 Close=1. */
+        bool capHold = index == SUB_CAPPING;
+        bool hold = body || capHold;
         unsigned open = body ? xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open :
                                xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Open;
         unsigned close = body ? xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Close :
                                 xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Close;
         char detail[88];
         snprintf(detail, sizeof(detail), "%s not confirmed (Open=%u Close=%u expected %u/0)",
-                 body ? "Body hold" : "Cap release", open, close, (unsigned)!body);
+                 body ? "Body hold" : capHold ? "Cap hold" : "Cap release", open, close, (unsigned)!hold);
         CDecap_Fault(body ? ERROR_CODE_DECAP_BODY_HOLD_NOT_CONFIRMED :
-                            ERROR_CODE_DECAP_CAP_OPEN_NOT_CONFIRMED, detail);
+                     capHold ? ERROR_CODE_DECAP_CAP_HOLD_NOT_CONFIRMED :
+                               ERROR_CODE_DECAP_CAP_OPEN_NOT_CONFIRMED, detail);
     }
+    return false;
+}
+
+/**
+ * @brief DECAP 후 Z 복귀가 끝난 시점에 뚜껑을 실제로 빼냈는지 확인한다(2026-12-01 사용자 요청, STANOS와 같음).
+ * R 회전은 스텝 수만 다 내보내면 완료로 보므로(엔코더 없음) 뚜껑이 너무 꽉 잠겨 R이 탈조하거나
+ * 그리퍼가 뚜껑 위에서 헛돌아도 알 수 없다. 이때 Z가 올라가면 그리퍼가 뚜껑에서 빠져 빈 채로 닫힌다(Close=1).
+ * Cap Open=0·Close=0(뚜껑을 물고 있음)이 아니면 E2873, Vial이 뚜껑째 Body에서 뽑혀 Body가 빈 채로 닫혔으면
+ * E2880으로 정지한다. Body를 풀거나 Y를 움직이기 전에 확인하므로 Vial은 Body에 잡힌 채 남는다.
+ * @param checkBody Vial 이송 운전(DECAP/LR)이면 true. 유닛 DECAP은 Body를 쓰지 않으므로 false.
+ * @return 둘 다 잡고 있으면 true, 오류 정지했으면 false.
+ */
+static bool CDecap_CheckDecapHold(bool checkBody){
+    char detail[88];
+    unsigned open = xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Open;
+    unsigned close = xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Close;
+    if (open || close){
+        snprintf(detail, sizeof(detail), "Cap not held after decap (Open=%u Close=%u expected 0/0)", open, close);
+        CDecap_Fault(ERROR_CODE_DECAP_CAP_LOST_AFTER_DECAP, detail);
+        return false;
+    }
+    open = xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open;
+    close = xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Close;
+    if (checkBody && (open || close)){
+        snprintf(detail, sizeof(detail), "Body not held after decap (Open=%u Close=%u expected 0/0)", open, close);
+        CDecap_Fault(ERROR_CODE_DECAP_BODY_HOLD_NOT_CONFIRMED, detail);
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief CAP을 시작하기 전에 Cap 그리퍼가 뚜껑을 물고 있는지(Open=0·Close=0) 확인한다(2026-12-01 사용자 요청).
+ * 빈 그리퍼(열림 1/0 또는 빈 채로 닫힘 0/1)로 CAP을 하면 돌기만 하고 정상 완료로 끝나므로,
+ * Y·Body·Z/R을 움직이기 전에 E2874로 정지한다. 뚜껑은 DECAP 뒤 계속 물고 있는 상태이므로 대기 없이 바로 판정한다.
+ * @return 뚜껑을 물고 있으면 true, 오류 정지했으면 false.
+ */
+static bool CDecap_CheckCapHeldForCap(void){
+    unsigned open = xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Open;
+    unsigned close = xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Close;
+    if (!open && !close) return true;
+    char detail[88];
+    snprintf(detail, sizeof(detail), "No cap held at CAP start (Open=%u Close=%u expected 0/0)", open, close);
+    CDecap_Fault(ERROR_CODE_DECAP_CAP_NOT_HELD_FOR_CAP, detail);
     return false;
 }
 
@@ -665,11 +727,31 @@ static void CDecap_Stop(unsigned char ch){
  *       정지시킨 경우를 놓치지 않도록 TMC429 실제 속도(VACTUAL)가 0인지도 확인한다.
  *       속도 SPI 읽기는 대기에 들어온 뒤 전류를 내릴 때까지만 하고, 내린 뒤에는 다시 읽지 않는다.
  */
+/**
+ * @brief CAP R 회전 구간의 R 전류를 PL RunCur[R]의 PL 58 %(CAP_R_CUR_PERCENT_OF, 기본 50%)로 낮추거나 PL RunCur[R]로 되돌린다(2026-11-27 사용자 요청).
+ * Drive_SetCurrent()는 구동/유지 CS를 다시 계산하고 유지 CS를 바로 드라이버에 쓴다. 구동 CS는 다음 이동 발행
+ * (Drive_AbsMove → TMC2660_SetRunCurrent) 또는 호출한 쪽이 올린다. 제어 주기(모션 뮤텍스 보유) 안에서만 호출한다.
+ */
+static void CDecap_SetRotateRCurrent(bool on){
+	if (sRotateRCurrent == on) return;
+	F32 current = xPL.Decapper.RunCur[aR];
+	if (on) current = current * (F32)CAP_R_CUR_PERCENT_OF(&xPL.Decapper) / 100.0f;
+	Drive_SetCurrent(aR, current, (U8)xPL.Decapper.StopCurRate[aR]);
+	sRotateRCurrent = on;
+}
+
 static void CDecap_HoldCurrentWhenStopped(void){
 	if (sPhase != DFSM_IDLE && !PauseContext.isPaused){
 		/* 동작 중: 다음 대기에서 다시 확인하도록 표시만 지운다. */
 		memset(sHoldApplied, 0, sizeof(sHoldApplied));
 		return;
+	}
+	/* STOP·오류·중단으로 CAP 회전 도중 대기에 들어왔으면 R이 멈춘 뒤 PL 전류로 되돌린다(유지 전류가 함께 기록된다).
+	 * 일시정지 중에는 재개 시 같은 전류로 이어 돌도록 그대로 둔다. */
+	if (sRotateRCurrent && sPhase == DFSM_IDLE && !PauseContext.isPaused &&
+	    !xSL.xR_Motor_Run.Motor_Run && TMC429_GetVelocity(aR) == 0){
+		CDecap_SetRotateRCurrent(false);
+		sHoldApplied[aR] = true;
 	}
 	for (U08 ch = 0; ch < STEP_CH_MAX; ch++){
 		bool running = ch == aZ ? xSL.xZ_Motor_Run.Motor_Run : xSL.xR_Motor_Run.Motor_Run;
@@ -823,16 +905,19 @@ static void CDecap_SyncZWithR(S32 zTarget, S32 rTarget, U32 *zAcc, S32 *zVel, U3
 
 /* Z축을 홈 기준으로 설정한 뒤 공압 Y축을 Forward 리미트로 복귀한다. */
 /**
- * @brief Cap·Body 해제 후 1.5초 대기 → Z 고속 탐색 → 저속 후퇴 → 저속 재접근
- *        → 감지 위치에서 Z_HOME_OFFSET_PULSE 물러남(그곳이 좌표 0) → Body 해제 → Y Forward 복귀를 진행한다.
+ * @brief Cap 해제 후 1.5초 대기 → Z 고속 탐색 → 저속 후퇴 → 저속 재접근
+ *        → 감지 위치에서 Z_HOME_OFFSET_PULSE 물러남(그곳이 좌표 0) → Body 해제 → 해제 완료 후 2초 대기 → Y Forward 복귀를 진행한다.
  * 각 호출은 현재 단계만 수행하며 센서 대기는 타임아웃으로 보호한다.
  * 이미 isHomed이면 종료한다. R축 원점 탐색은 이 함수에 포함되어 있지 않다.
  * @note Z 속도 이동은 TMC429를 직접 쓰므로 여기서 구동 전류로 올리고(TMC2660_SetRunCurrent),
  *       Z 정지를 확인한 뒤 유지 전류로 내린다. 가속도는 CDecap_ToDriverAcc()로 환산해 넘긴다.
  * @note Y를 움직이기 전에 Body를 먼저 푼다(오류 정지 후 잡힌 채 남아 있을 수 있다).
- * @note 2026-11-20 사용자 요청: Z를 움직이기 전에 Cap·Body를 모두 풀고 HOME_GRIP_RELEASE_WAIT_MS(1.5초) 기다린다.
- *       전원이 내려갔다 올라온 뒤 바이알·뚜껑을 잡은 채 HOME하면 Z가 들고 올라가고 Y도 움직이기 때문이다.
+ * @note 2026-11-20 사용자 요청: Z를 움직이기 전에 Cap을 풀고 HOME_GRIP_RELEASE_WAIT_MS(1.5초) 기다린다.
+ *       전원이 내려갔다 올라온 뒤 뚜껑을 잡은 채 HOME하면 Z가 바이알을 들고 올라가기 때문이다.
  *       센서 확인 없이 시간으로만 기다린다(대기 중 R·Z·Y는 움직이지 않는다).
+ * @note 2026-11-25 사용자 요청: Body는 시작 시 풀지 않고 현재 상태(잡고 있으면 잡은 채)로 Z를 끝까지 올린다.
+ *       뚜껑이 Z 천장에 눌려 붙어 있어도 바이알이 딸려 올라가지 않게 하기 위해서다. Z 완료 후 Body를 풀고,
+ *       해제가 끝난 뒤 BODY_RELEASE_Y_DELAY_MS(2초, 2026-12-04 이전 1초)를 더 기다려 Y Forward 한다.
  */
 static void CDecap_Homing(void){
 	sHomingSequence_t*   Homing;
@@ -858,9 +943,8 @@ static void CDecap_Homing(void){
 
 	switch(Homing->Step){
 	    case CDECAP_HOMING_START:
-	        /* Z를 움직이기 전에 Cap·Body를 모두 푼다(2026-11-20 사용자 요청). */
+	        /* Z를 움직이기 전에 Cap만 푼다(2026-11-20). Body는 Z 완료 후 푼다(2026-11-25 사용자 요청). */
 	        Air_CTCap_Gripper(CT_GRIP_RELEASE);
-	        Air_CTBody_Gripper(CT_GRIP_RELEASE);
 	        previousTime[SUB_BODY_GRIP_WAIT] = gTriggerCount;
 	        Homing->Step = CDECAP_HOMING_GRIP_RELEASE;
 	        break;
@@ -970,6 +1054,12 @@ static void CDecap_Homing(void){
 	        break;
 	    case CDECAP_HOMING_BODY_RELEASE:
 	        if (!CDecap_WaitBodyRelease()) { return; }
+	        /* 해제가 끝난 시점부터 BODY_RELEASE_Y_DELAY_MS를 더 기다린다(2026-11-25 사용자 요청). */
+	        previousTime[SUB_BODY_GRIP_WAIT] = gTriggerCount;
+	        Homing->Step = CDECAP_HOMING_BODY_RELEASE_SETTLE;
+	        break;
+	    case CDECAP_HOMING_BODY_RELEASE_SETTLE:
+	        if ((gTriggerCount - previousTime[SUB_BODY_GRIP_WAIT]) < MS_TO_TICKS(BODY_RELEASE_Y_DELAY_MS)) { return; }
 		Air_Y_Forward();
 	    	CDecap_StartTimeout();
 	        Homing->Step = CDECAP_HOMING_Y_WAIT;
@@ -1113,7 +1203,7 @@ static void CDecap_Resume(void){
  * @brief HOME 완료 상태에서 Z를 0 pulse로 이동하고, Body를 푼 뒤 Y를 Forward로 복귀시킨다.
  * 새 원점 탐색이 아닌 기존 좌표계의 복귀 동작이다. 미원점 상태면 이동 없이 END_OK로 종료한다.
  * @note 오류 정지 후 Body가 잡힌 채 남아 있을 수 있으므로 Y를 움직이기 전에 항상 Body를 푼다
- *       (열림 확인 또는 BODY_GRIP_WAIT_MS 경과).
+ *       (Z 0 도착 후 해제 → 열림 확인(6 s 안에 안 되면 E2882, 2026-12-01) → BODY_RELEASE_Y_DELAY_MS 추가 대기, 2026-11-25).
  */
 static void CDecap_Origin(void){
     switch(Origin_Step){
@@ -1142,6 +1232,13 @@ static void CDecap_Origin(void){
 
         case Recovery_Body_Release:
             if(!CDecap_WaitBodyRelease()) return;
+            /* 해제가 끝난 시점부터 BODY_RELEASE_Y_DELAY_MS를 더 기다린다(2026-11-25 사용자 요청). */
+            previousTime[SUB_BODY_GRIP_WAIT] = gTriggerCount;
+            Origin_Step = Recovery_Body_Release_Settle;
+            break;
+
+        case Recovery_Body_Release_Settle:
+            if ((gTriggerCount - previousTime[SUB_BODY_GRIP_WAIT]) < MS_TO_TICKS(BODY_RELEASE_Y_DELAY_MS)) return;
             /* Y축을 Forward 방향으로 이동 */
             Air_Y_Forward();
             CDecap_StartTimeout();
@@ -1174,13 +1271,21 @@ static void CDecap_Origin(void){
 
 /**
  * @brief Body 해제 출력 뒤 Y를 움직여도 되는지 판정한다.
- * Open=1/Close=0(열림)이 보이면 바로, 아니면 BODY_GRIP_WAIT_MS 경과 후 true다.
- * 해제 실패를 오류로 정지하는 코드는 아직 없으므로 시간 경과로 진행한다. previousTime이라 PAUSE 보정 대상이다.
+ * Open=1/Close=0(열림)이 보이면 바로 true다. previousTime이라 PAUSE 보정 대상이다.
+ * 2026-12-01 사용자 요청: 이전에는 열림이 안 보여도 BODY_GRIP_WAIT_MS가 지나면 통과해, 바이알을 문 채로 Y가 움직일 수 있었다.
+ * 이제 BODY_GRIP_WAIT_MS + GRIP_SENSOR_TIMEOUT_MS(6 s) 안에 열림이 확인되지 않으면 E2882로 정지하고 Y를 움직이지 않는다.
+ * @return 열림 확인이면 true, 대기 중이거나 오류 정지했으면 false.
  */
 static bool CDecap_WaitBodyRelease(void){
-	bool opened = xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open &&
-	              !xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Close;
-	return opened || (gTriggerCount - previousTime[SUB_BODY_GRIP_WAIT]) >= MS_TO_TICKS(BODY_GRIP_WAIT_MS);
+	unsigned open = xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open;
+	unsigned close = xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Close;
+	if (open && !close) return true;
+	if ((gTriggerCount - previousTime[SUB_BODY_GRIP_WAIT]) >= MS_TO_TICKS(BODY_GRIP_WAIT_MS + GRIP_SENSOR_TIMEOUT_MS)){
+		char detail[88];
+		snprintf(detail, sizeof(detail), "Body release not confirmed (Open=%u Close=%u expected 1/0)", open, close);
+		CDecap_Fault(ERROR_CODE_DECAP_BODY_RELEASE_NOT_CONFIRMED, detail);
+	}
+	return false;
 }
 
 /**
@@ -1219,22 +1324,65 @@ static bool CDecap_CheckGripSensorFault(void){
 }
 
 /**
+ * @brief CAP/DECAP R 회전 직전에 R 좌표를 다시 잡는다(2026-11-26 사용자 요청).
+ * DECAP: R=0 → RDecapPos(PL 57)까지. CAP: R=RDecapPos+CAP_EXTRA_R_PULSE(같은 부호, 0이면 +) → 0, 즉 1바퀴 더 돈다.
+ * R은 원점 센서가 없어 각도 자체보다 회전량이 중요하므로 HOME(CDECAP_HOMING_COMPLETE)과 같이 정지 확인 후 좌표를 쓴다.
+ * Z 동기(CDecap_SyncZWithR)는 이 좌표에서 목표까지의 거리로 계산하므로 DECAP/CAP 회전수가 달라도 Z가 각각 맞춰진다.
+ * @return true: 좌표 설정 완료. false: R 정지 대기(다음 주기 재시도) 또는 시작 좌표 범위 초과/정지 시간 초과로 오류 정지.
+ */
+static bool CDecap_PrepareRRotation(bool capping, U32 timeoutMs){
+	if (xSL.xR_Motor_Run.Motor_Run || TMC429_GetVelocity(aR) != 0){
+		CDecap_CheckTimeout(CDecap_MotionTimeout(timeoutMs), "R stop not confirmed before rotation");
+		return false;
+	}
+	int64_t extra = xPL.Decapper.RDecapPos < 0 ? -(int64_t)CAP_EXTRA_R_PULSE : (int64_t)CAP_EXTRA_R_PULSE;
+	int64_t start = capping ? (int64_t)xPL.Decapper.RDecapPos + extra : 0;
+	if (!CDecap_ValidateTarget(aR, start)) return false;   /* 범위 밖이면 ERROR_CODE_DECAP_LIMIT로 오류 정지 */
+	/* 램프 모드에서 좌표만 바꾸면 옛 XTARGET으로 다시 움직이므로 속도 모드 정지로 바꾼 뒤 쓴다(HOME과 같은 이유). */
+	CDecap_Stop(aR);
+	TMC429_SetPosition(aR, CDecap_AxisToDriver(aR, (S32)start));
+	xCD.Decapper.Motor_TargetPos[aR] = (S32)start;
+	sMoveTarget[aR] = (S32)start;
+	sMovePending[aR] = false;
+	return true;
+}
+
+/**
  * @brief 체결·분리의 공통 단계를 진행한다. 자동 운전은 Vial 고정과 Y 이송을 추가한다.
- * 자동 순서: CT 확인 → (Body 해제 확인) → Y 후진(Vial 당겨오기) → Y Back 감지 후 1초 대기 → Body 잡기·확인 → Z/R 분리·체결
- *            → Z 복귀 → Body 풀기·대기 → Y 전진 → 완료. Z/R은 Y Back + Body 고정 상태에서만 움직인다.
+ * 자동 순서: CT 확인 → (Body 해제 확인) → Y 후진(Vial 당겨오기) → Y Back 감지 후 2초 대기 → Body 잡기·확인 → Z/R 분리·체결
+ *            → Z 복귀(Body는 잡은 채) → Body 풀기·해제 확인 → 2초 대기 → Y 전진 → 완료. Z/R은 Y Back + Body 고정 상태에서만 움직인다.
  * 유닛 운전(UDECAP/UCAP)은 Y/Body 단계 없이 Z/R/Cap 그리퍼만 사용한다.
+ * @note 그리퍼 센서 확인(2026-12-01 사용자 요청): CAP 시작 뚜껑 보유(E2874, step 0), DECAP Cap 잡기(E2872, step 7),
+ *       DECAP Z 복귀 후 뚜껑·Body 보유(E2873/E2880, DECAP step 10, UDECAP step 12), Y 이동 전 Body 열림(E2882).
  * @note 단계 enum 값은 GERD step 번호로 노출되므로 기존 값을 유지하고 Body_Release만 뒤에 추가했다.
  */
+/**
+ * @brief 자동 DECAP/CAP 시작 시 CT 확인 1회를 기록하고 진행 여부를 돌려준다(2026-12-04 시험, 2026-12-07 실행 모드).
+ * @note LR 무시 모드(sCtBypassOnce)일 때만 미감지여도 true를 돌려주고 미감지 횟수만 늘린다.
+ */
+static bool CDecap_CheckCtDetect(void){
+	bool bypass = sCtBypassOnce;
+	sCtBypassOnce = false;
+	sCtCheckCount++;
+	if (xSL.CDecapping_Sensor.CT_Detect_Sensor) return true;
+	sCtMissCount++;
+	xprintf("CT not detected (miss %lu / check %lu)\n", (unsigned long)sCtMissCount, (unsigned long)sCtCheckCount);
+	return bypass;
+}
+
 static void CDecap_RunCapSequence(bool capping, bool transferVial){
 	U32 timeout = capping ? CAPPING_TIMEOUT_MS : DECAPPING_TIMEOUT_MS;
 	CDecapping_Statmachin_state ready = capping ? CDecapping_Capping_Ready : CDecapping_Decapping_Ready;
 
 	switch (CDecapping_Step){
 	case CDecapping_Idle:
+		/* CAP(CAP, UCAP, LR의 CAP 절반)은 뚜껑을 물고 있어야 시작한다. 없으면 아무것도 움직이지 않고 E2874(2026-12-01). */
+		if (capping && !CDecap_CheckCapHeldForCap()) return;
 		if (!transferVial){
 			CDecapping_Step = ready;
 		}
-		else if (xSL.CDecapping_Sensor.CT_Detect_Sensor && xSL.isHomed){
+		/* CT 확인은 CDecap_CheckCtDetect()에서 센다. 미감지면 LR 무시 모드에서만 진행한다(2026-12-07). */
+		else if (xSL.isHomed && CDecap_CheckCtDetect()){
 			xprintf("There is CT \n");
 			/* Y를 움직이기 전에 Body가 풀려 있어야 한다. 오류 정지 후에는 잡힌 채 남아 있을 수 있다. */
 			Air_CTBody_Gripper(CT_GRIP_RELEASE);
@@ -1305,20 +1453,33 @@ static void CDecap_RunCapSequence(bool capping, bool transferVial){
 
 	case CDecapping_Cap_UpWait:
 	case CDecapping_sData_Decapping: {
-		/* CAP은 Up 도착 후 대기, DECAP은 Cap 잡기 후 대기. 둘 다 previousTime이라 PAUSE 보정 대상이다. */
-		U32 waitMs = capping ? CAP_UP_DWELL_MS : CAP_GRIP_WAIT_MS;
-		if ((gTriggerCount - previousTime[SUB_CAPPING]) < MS_TO_TICKS(waitMs)) return;
+		/* CAP은 Up 도착 후 대기, DECAP은 Cap 잡기 후 대기. 둘 다 previousTime이라 PAUSE 보정 대상이다.
+		 * 2026-12-01 사용자 요청(STANOS와 같음): DECAP은 시간만 기다리지 않고 뚜껑을 잡았는지(Cap Open=0·Close=0) 확인한다.
+		 * CAP_GRIP_WAIT_MS 뒤에도 아니면 GRIP_SENSOR_TIMEOUT_MS 더 기다리고 E2872로 정지한다(회전·상승 없음).
+		 * 뚜껑을 못 잡으면 그리퍼가 빈 채로 끝까지 닫혀 Close=1이 된다. */
+		if (capping){
+			if ((gTriggerCount - previousTime[SUB_CAPPING]) < MS_TO_TICKS(CAP_UP_DWELL_MS)) return;
+		}
+		else if (!CDecap_WaitForGripper(SUB_CAPPING, CAP_GRIP_WAIT_MS,
+				!xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Open &&
+				!xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Close)) return;
 
 		S32 zTarget = capping ? xPL.Decapper.ZCap_SidePos : xPL.Decapper.ZCap_UpPos;
 		S32 rTarget = capping ? 0 : xPL.Decapper.RDecapPos;
 		/* 두 축의 목표가 모두 유효한 경우에만 R/Z 이동을 시작한다. */
 		if (!CDecap_ValidateTarget(aZ, zTarget) ||
 		    !CDecap_CheckZMove(xCD.Decapper.Motor_CurPos, zTarget)) return;
+		/* 2026-11-26: 회전 시작 위치를 다시 잡아 DECAP은 항상 PL 57만큼, CAP은 PL 57 + 1바퀴만큼 돈다.
+		 * (이전에는 CAP이 현재 위치→0이라 HOME 직후 단독 CAP은 돌지 않았다.) Z 동기 계산이 이 거리를 쓰므로 먼저 한다. */
+		if (!CDecap_PrepareRRotation(capping, timeout)) return;
 		/* R이 RDecapPos(4바퀴)를 도는 동안 Z가 Up↔Side를 같이 끝내도록 이 구간의 속도만 맞춘다(2026-11-20). */
 		U32 zAcc = xPL.Decapper.ZDecapAcc;
 		S32 zVel = xPL.Decapper.ZDecapVel;
 		S32 rVel = xPL.Decapper.RDecapVel;
 		CDecap_SyncZWithR(zTarget, rTarget, &zAcc, &zVel, xPL.Decapper.RDecapAcc, &rVel);
+		/* CAP(뚜껑 조이기)의 R 회전 구간만 R 전류를 PL RunCur[R]의 PL 58 %(기본 50%)로 낮춘다(2026-11-27). 다 잠긴 뒤 몸통 대신 R 모터가 미끄러지게 한다.
+		 * DECAP은 PL RunCur[R] 그대로(2026-11-25의 DECAP 1.2 올림 제거). */
+		if (capping) CDecap_SetRotateRCurrent(true);
 		if (!CD_ABSMove(aR, xPL.Decapper.RDecapAcc, (unsigned int)rVel, rTarget)) return;
 		if (!CD_ABSMove(aZ, zAcc, (unsigned int)zVel, zTarget)) return;
 		CDecap_StartTimeout();
@@ -1337,6 +1498,11 @@ static void CDecap_RunCapSequence(bool capping, bool transferVial){
 			return;
 		}
 		if (!CDecap_IsMoveComplete(aZ) || !CDecap_IsMoveComplete(aR)) return;
+		/* CAP R 회전이 끝났으므로 바로 PL RunCur[R]로 되돌리고, 남은 단계는 이전과 같이 PL 구동 전류로 유지한다. */
+		if (sRotateRCurrent){
+			CDecap_SetRotateRCurrent(false);
+			TMC2660_SetRunCurrent(aR);
+		}
 		if (capping){
 			Air_CTCap_Gripper(CT_GRIP_RELEASE);
 			previousTime[SUB_CAP_UNGRIP_WAIT] = gTriggerCount;
@@ -1356,6 +1522,8 @@ static void CDecap_RunCapSequence(bool capping, bool transferVial){
 
 	case CDecapping_Move_PrevY:
 		if (CDecap_CheckTimeout(CDecap_MotionTimeout(timeout),"Z return stop or target not confirmed") || !CDecap_IsMoveComplete(aZ)) return;
+		/* DECAP: 뚜껑을 못 돌려 Z 상승 때 놓쳤으면 Body를 풀기 전에 E2873으로 정지한다(2026-12-01, STANOS와 같음). */
+		if (!capping && !CDecap_CheckDecapHold(transferVial)) return;
 		if (transferVial){
 			/* Z 복귀 후 Body를 먼저 풀고, 해제 시간을 기다린 뒤 Y를 움직인다. */
 			Air_CTBody_Gripper(CT_GRIP_RELEASE);
@@ -1369,6 +1537,13 @@ static void CDecap_RunCapSequence(bool capping, bool transferVial){
 
 	case CDecapping_Body_Release:
 		if (!CDecap_WaitBodyRelease()) return;
+		/* 해제가 끝난 시점부터 BODY_RELEASE_Y_DELAY_MS를 더 기다린다(2026-11-25 사용자 요청: 공압이 느릴 수 있음). */
+		previousTime[SUB_BODY_GRIP_WAIT] = gTriggerCount;
+		CDecapping_Step = CDecapping_Body_Release_Settle;
+		break;
+
+	case CDecapping_Body_Release_Settle:
+		if ((gTriggerCount - previousTime[SUB_BODY_GRIP_WAIT]) < MS_TO_TICKS(BODY_RELEASE_Y_DELAY_MS)) return;
 		Air_Y_Forward();
 		CDecap_StartTimeout();
 		CDecapping_Step = CDecapping_Complete_Wait;
@@ -1384,6 +1559,8 @@ static void CDecap_RunCapSequence(bool capping, bool transferVial){
 		/* 유닛 DECAP은 이 단계에서 마지막 Z 복귀를 확인한다. */
 		if (!capping && !transferVial &&
 				(CDecap_CheckTimeout(CDecap_MotionTimeout(timeout), "Z return stop or target not confirmed") || !CDecap_IsMoveComplete(aZ))) return;
+		/* 유닛 DECAP도 Z 복귀 후 뚜껑을 물고 있는지 확인한다(Body는 쓰지 않으므로 Cap만, E2873, 2026-12-01). */
+		if (!capping && !transferVial && !CDecap_CheckDecapHold(false)) return;
 		CDecapping_Step = CDecapping_Idle;
 		sPhase = DFSM_END_OK;
 		break;
@@ -1434,8 +1611,14 @@ static void Decap_cap_LR(void){
 		}
 		if ((gTriggerCount - previousTime[SUB_LR_CT_WAIT]) < MS_TO_TICKS(CT_DETECT_WAIT_MS)) return;
 		sLongRunCtWait = false;
-		CDecap_Fault(ERROR_CODE_DECAP_STATE, "CT vial not detected");
-		return;
+		if (!sCtIgnore){
+			sCtCheckCount++;
+			sCtMissCount++;
+			CDecap_Fault(ERROR_CODE_DECAP_STATE, "CT vial not detected");
+			return;
+		}
+		/* CT 무시 모드(CTIGN 1, 2026-12-07): 정지하지 않고 진행한다. 미감지 횟수는 시퀀스 시작(CDecap_CheckCtDetect)에서 센다. */
+		sCtBypassOnce = true;
 	}
 	sLongRunCtWait = false;
 	switch (xCD.Decapper.phaseDecapCap){
@@ -1490,6 +1673,23 @@ U32 CDecap_GetOperationId(void) { return sOperationId; }
 int CDecap_GetOperationResult(void) { return sOperationResult; }
 bool CDecap_IsPaused(void) { return PauseContext.isPaused; }
 U32 CDecap_GetLongRunLimit(void) { return sLongRunLimit; }
+
+void CDecap_GetCtDetectStats(U32 *missCount, U32 *checkCount){
+	taskENTER_CRITICAL();
+	*missCount = sCtMissCount;
+	*checkCount = sCtCheckCount;
+	taskEXIT_CRITICAL();
+}
+
+void CDecap_ResetCtDetectStats(void){
+	taskENTER_CRITICAL();
+	sCtMissCount = 0U;
+	sCtCheckCount = 0U;
+	taskEXIT_CRITICAL();
+}
+
+void CDecap_SetCtIgnore(bool enable){ sCtIgnore = enable; }
+bool CDecap_GetCtIgnore(void){ return sCtIgnore; }
 
 /**
  * @brief 아직 보내지 않은 LR 사이클 완료 횟수가 있으면 꺼내고 true를 반환한다(한 번만 반환).
@@ -1655,6 +1855,7 @@ void CDecap_Action_Statemachine(teXActionType actionType) {
 				CDecapping_Step = CDecapping_Idle;
 				sLongRunInterval = false; /* 첫 DECAP은 대기 없이 시작 */
 				sLongRunCtWait = false;
+				sCtBypassOnce = false;
 				sLongRunReportPending = false; /* 이전 LR의 보내지 못한 알림은 버린다 */
 			}
 			sPhase = ActionToPhase[actionType];
@@ -1729,6 +1930,7 @@ static void ResetAllSubPhases(void) {
     sZMoveDirection = 0;
     sLongRunInterval = false;
     sLongRunCtWait = false;
+    sCtBypassOnce = false;
     memset(sHoldApplied, 0, sizeof(sHoldApplied)); /* 대기 진입 후 정지를 다시 확인하고 전류를 내린다 */
     memset(sMoveTimeoutMs, 0, sizeof(sMoveTimeoutMs));
     memset(sMovePending, 0, sizeof(sMovePending));

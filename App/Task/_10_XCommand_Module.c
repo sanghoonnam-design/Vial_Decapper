@@ -10,6 +10,8 @@
  *                설계됨.
  ******************************************************************************/
 #include <limits.h>
+#include <math.h>
+#include <string.h>
 
 #include "XSystemInfo.h"
 #include "_10_XCommand_Module.h"
@@ -35,8 +37,8 @@ const tsXCommandMapping gModuleCommandTable[] =
         /** @note USER CODE BEGIN */
 
         /*User Command*/
-        {0, "GPOS", /*      */ CMD_Handle_GPOS,/*             */ "Pure position query.",/*              */"GPOS Z|R"},
-        {0, "TEACH", /*     */ CMD_Handle_TEACH,/*            */ "Set explicit teaching position.",/*   */ "TEACH idx,pulse"},
+        {0, "GPOS", /*      */ CMD_Handle_GPOS,/*             */ "Pure position query.",/*              */"GPOS Z|R (Z:mm, R:turn)"},
+        {0, "TEACH", /*     */ CMD_Handle_TEACH,/*            */ "Set explicit teaching position.",/*   */ "TEACH idx,value (Z:mm, R:turn)"},
         {0, "PGET", /*      */ CMD_Handle_PGET,/*             */ "Read Decapper parameter.",/*          */"PGET idx"},
         {0, "PCONFIG", /*   */ CMD_Handle_PCONFIG,/*          */ "Get API schema/index base.", /*       */"PCONFIG"},
 
@@ -66,7 +68,7 @@ const tsXCommandMapping gModuleCommandTable[] =
 		{1, "PL", /*        */ CMD_Handle_Print_PL, /*        */ "Print PL.", /*                        */ "PL <...>"}, // PL 출력
 
 		{1, "ORG", /*       */ CMD_Handle_ORIGIN, /*          */ "Move to origin position.", /*     	*/ "ORG"}, // 기존 원점 좌표로 복귀 요청
-		{1, "MOVE", /*      */ CMD_Handle_MOVE, /*            */ "Move Z/R axis.", /*               	*/ "MOVE <R|A> <Z|R> <pulse>"}, // Z/R 축 상대/절대 위치 이동
+		{1, "MOVE", /*      */ CMD_Handle_MOVE, /*            */ "Move Z/R axis.", /*               	*/ "MOVE <R|A> <Z|R> <Z:mm|R:turn>"}, // Z/R 축 상대/절대 위치 이동(2026-11-26: Z mm, R 회전수)
 		{1, "READY", /*     */ CMD_Handle_READY, /*            */ "Move Y axis to limit.", /*          	*/ "READY <0|1>"}, // 0: Y Forward, 1: Y Back
 
 		{1, "UDECAP", /*    */ CMD_Handle_UDECAP, /*          */ "Run unit decapping.", /*          	*/ "UDECAP"}, // Z/R 중심의 유닛 분리 시험
@@ -77,6 +79,8 @@ const tsXCommandMapping gModuleCommandTable[] =
 
 		{1, "BGRIP", /*     */ CMD_Handle_BGRIP, /*           */ "Set body gripper output.", /*     	*/ "BGRIP <0|1>"}, // Body 그리퍼 출력 요청
 		{1, "CGRIP", /*     */ CMD_Handle_CGRIP, /*           */ "Set cap gripper output.", /*      	*/ "CGRIP <0|1>"}, // Cap 그리퍼 출력 요청
+		{1, "GDC", /*       */ CMD_Handle_GDC, /*             */ "CT detect miss count.", /*         */ "GDC [0] (0: clear)"}, // 2026-12-04: CT 미감지 횟수
+		{1, "CTIGN", /*     */ CMD_Handle_CTIGN, /*           */ "LR CT ignore mode.", /*            */ "CTIGN [0|1]"}, // 2026-12-07: LR에서 CT 미감지 무시
 		{1, "RPOS", /*		*/ CMD_Handle_RPOS, /*            */ "Capture Z/R teaching position.", /*      	*/ "RPOS [Z|R] (default: both)"}, // 기본은 ZCap_UpPos와 RDecapPos를 함께 캡처
 
         /** @note USER CODE END */
@@ -167,13 +171,140 @@ __attribute__((unused)) static int GetParamFloat(const tsXParsedData *parsedData
     return NO;
 }
 
+/**
+ * @brief R DECAP 회전수(바퀴, 소수 첫째 자리까지)를 pulse로 바꾼다. 2026-11-26 사용자 요청.
+ * PL/TEACH 57(RDecapPos)은 회전수로 받고, 내부 저장(xPL·EEPROM)과 모션은 그대로 pulse다.
+ * 0.1바퀴 = R_PULSE_PER_REV/10 = 23040 pulse. 소수 둘째 자리 이하가 있거나(예: 2.55) 범위를 넘으면 false다.
+ * 범위: ±RDECAP_MAX_TURNS(35바퀴, 2026-11-26 사용자 지정, 이전 ±36.4). CAP은 이 값보다 CAP_EXTRA_R_PULSE(1바퀴)
+ * 더 돌고 그 시작 좌표(최대 36바퀴)가 TMC429 24비트(±8388607 pulse ≈ ±36.4바퀴)에 들어가야 한다.
+ * 부호는 회전 방향 그대로 유지한다(예: -2.5).
+ */
+static bool RDecap_TurnsToPulse(float turns, S32 *pulse)
+{
+    float tenths = turns * 10.0f;
+    if (!(tenths >= -1000.0f && tenths <= 1000.0f)) return false;   /* NaN·과대값 */
+    long rounded = lroundf(tenths);
+    if (fabsf(tenths - (float)rounded) > 0.01f) return false;       /* 0.1바퀴 단위만 허용 */
+    if (rounded > RDECAP_MAX_TURNS * 10L || rounded < -RDECAP_MAX_TURNS * 10L) return false;
+    int64_t value = (int64_t)rounded * (R_PULSE_PER_REV / 10);
+    *pulse = (S32)value;
+    return true;
+}
+
+/**
+ * @brief RDecapPos(pulse)를 가장 가까운 0.1바퀴로 반올림해 "2.5", "-0.5" 형식으로 응답 버퍼에 쓴다.
+ * RPOS R → SAVE R처럼 0.1바퀴 배수가 아닌 값이 저장돼 있으면 표시만 반올림된다(내부 값은 그대로).
+ */
+static void RDecap_AddTurns(S32 pulse)
+{
+    const int64_t tenthPulse = R_PULSE_PER_REV / 10;
+    int64_t value = pulse;
+    int64_t tenths = (value >= 0 ? value + tenthPulse / 2 : value - tenthPulse / 2) / tenthPulse;
+    int64_t magnitude = tenths < 0 ? -tenths : tenths;
+    char text[24];
+    snprintf(text, sizeof(text), "%s%ld.%ld", tenths < 0 ? "-" : "", (long)(magnitude / 10), (long)(magnitude % 10));
+    XBuffer_AddString(xSendMsg, text, NO_COMMA);
+}
+
+/* 단위 변환 후 pulse 상한(2026-11-26).
+ * COORD: 좌표·이동량·소프트 리미트(TMC429 24비트 XACTUAL/XTARGET, ±8388607).
+ * WIDE : 기본 리미트(7, 8)·속도·가속도(14, 15, 19, 20). pulse 정수로 받던 때처럼 32비트 범위를 받는다
+ *        (예: R 기본 리미트 공장값 R_Limmit_mm = 11520000 pulse = 50바퀴를 읽어 그대로 다시 써도 거부되지 않게). */
+#define CMD_COORD_LIMIT     (8388607)
+#define CMD_WIDE_LIMIT      (INT32_MAX)
+
+/**
+ * @brief 명령 인자의 Z 값(mm, mm/s, mm/s²)을 pulse 단위로 바꾼다. 2026-11-26 사용자 요청.
+ * PC SW·CLI는 Z를 mm로 주고받고, 내부 저장(xPL·EEPROM)·모션·좌표는 그대로 pulse다.
+ * 1 mm = Z_PULSE_PER_MM(800) pulse, 가장 가까운 pulse로 반올림한다(1 pulse = 0.00125 mm).
+ * 숫자가 아니거나 반올림한 pulse가 ±limit(CMD_COORD_LIMIT/CMD_WIDE_LIMIT)를 넘으면 false다.
+ * 범위는 반올림한 뒤 판단한다(PGET 표시값을 그대로 다시 보내면 경계값도 받아지도록).
+ */
+static bool ZMm_ParamToPulse(const tsXParsedData *parsedData, int index, S32 limit, S32 *pulse)
+{
+    float mm;
+    if (GetParamFloat(parsedData, index, &mm) == NO) return false;
+    double value = (double)mm * (double)Z_PULSE_PER_MM;
+    double bound = (double)limit + 0.5;                              /* 반올림 결과가 ±limit 이내 */
+    if (!(value > -bound && value < bound)) return false;            /* NaN·과대값 */
+    *pulse = (S32)lround(value);
+    return true;
+}
+
+/**
+ * @brief Z pulse 값을 mm(소수 셋째 자리까지 반올림, 끝의 0 생략)로 응답 버퍼에 쓴다.
+ * 예) 24000 → "30", 26100 → "32.625", -1000 → "-1.25". 0.001 mm 반올림 오차(최대 0.4 pulse)라
+ * 같은 값을 다시 보내면 원래 pulse로 돌아온다.
+ */
+static void ZMm_AddValue(S32 pulse, bool isAddComma)
+{
+    int64_t scaled = (int64_t)pulse * 1000;
+    int64_t milli = (scaled >= 0 ? scaled + Z_PULSE_PER_MM / 2 : scaled - Z_PULSE_PER_MM / 2) / Z_PULSE_PER_MM;
+    int64_t magnitude = milli < 0 ? -milli : milli;
+    long frac = (long)(magnitude % 1000);
+    char text[24];
+    int len = snprintf(text, sizeof(text), "%s%ld", milli < 0 ? "-" : "", (long)(magnitude / 1000));
+    if (frac != 0 && len > 0 && len < (int)sizeof(text)) {
+        char *end = text + len;
+        snprintf(end, sizeof(text) - (size_t)len, ".%03ld", frac);
+        /* 끝의 0 제거: 32.500 → 32.5 */
+        char *last = end + strlen(end) - 1;
+        while (last > end && *last == '0') *last-- = '\0';
+    }
+    XBuffer_AddString(xSendMsg, text, isAddComma);
+}
+
+/**
+ * @brief R 회전수(바퀴, 바퀴/s, 바퀴/s²)를 R pulse로 바꾼다(MOVE R, PL 리미트·속도·가속도). 2026-11-26 사용자 요청.
+ * 1바퀴 = R_PULSE_PER_REV(230400) pulse, 가장 가까운 pulse로 반올림한다. 부호는 회전 방향이다.
+ * 숫자가 아니거나 반올림한 pulse가 ±limit(CMD_COORD_LIMIT ≈ ±36.4바퀴 / CMD_WIDE_LIMIT)를 넘으면 false다.
+ * PL/TEACH 57(RDecapPos)은 0.1바퀴 단위 검사가 있는 RDecap_TurnsToPulse()를 쓴다.
+ */
+static bool RTurn_ParamToPulse(const tsXParsedData *parsedData, int index, S32 limit, S32 *pulse)
+{
+    float turns;
+    if (GetParamFloat(parsedData, index, &turns) == NO) return false;
+    double value = (double)turns * (double)R_PULSE_PER_REV;
+    double bound = (double)limit + 0.5;                              /* 반올림 결과가 ±limit 이내 */
+    if (!(value > -bound && value < bound)) return false;            /* NaN·과대값 */
+    *pulse = (S32)lround(value);
+    return true;
+}
+
+/**
+ * @brief R pulse 값을 회전수(소수 places자리까지 반올림, 끝의 0 생략)로 응답 버퍼에 쓴다.
+ * places 4: GPOS R, RPOS R 위치(0.0001바퀴 = 23 pulse, 표시만 반올림). 예) 576000 → "2.5", -3200 → "-0.0139"
+ * places 6: R 리미트·속도·가속도 PGET(2026-11-26). 0.000001바퀴 = 0.23 pulse라 같은 값을 다시 보내면 원래 pulse로 돌아온다.
+ *           예) 50000 pulse/s → "0.217014", 300000 pulse/s² → "1.302083"
+ */
+static void RTurn_AddValue(S32 pulse, int places, bool isAddComma)
+{
+    int64_t unit = places >= 6 ? 1000000 : 10000;
+    int width = places >= 6 ? 6 : 4;
+    int64_t scaled = (int64_t)pulse * unit;
+    int64_t scaledTurns = (scaled >= 0 ? scaled + R_PULSE_PER_REV / 2 : scaled - R_PULSE_PER_REV / 2) / R_PULSE_PER_REV;
+    int64_t magnitude = scaledTurns < 0 ? -scaledTurns : scaledTurns;
+    long frac = (long)(magnitude % unit);
+    char text[24];
+    int len = snprintf(text, sizeof(text), "%s%ld", scaledTurns < 0 ? "-" : "", (long)(magnitude / unit));
+    if (frac != 0 && len > 0 && len < (int)sizeof(text)) {
+        char *end = text + len;
+        snprintf(end, sizeof(text) - (size_t)len, ".%0*ld", width, frac);
+        /* 끝의 0 제거: 2.5000 → 2.5 */
+        char *last = end + strlen(end) - 1;
+        while (last > end && *last == '0') *last-- = '\0';
+    }
+    XBuffer_AddString(xSendMsg, text, isAddComma);
+}
+
 //======================================================================================
 // @USER CODE START
 //======================================================================================
 
 /*User Command*/
 /**
- * @brief GSTA/ST에 기존 상태 5개와 Cap/Vial 보유 상태를 순서대로 기록한다.
+ * @brief GSTA/ST에 기존 상태 5개와 Cap 보유·Body 보유·Vial 감지를 순서대로 기록한다.
+ * 2026-12-03: [07] isGripBody는 Body 그리퍼 센서 기준으로 바뀌고, 이전 [07](Forward CT)은 [08] isVialDetect로 옮겼다.
  * Decapper 오류를 공통 오류 값에 동기화한 뒤 보고한다. 동작 완료 여부는 이 상태로 확인한다.
  */
 void CMD_Handle_GSTA(const tsXParsedData *parsedData, U08 useTCP){
@@ -187,7 +318,8 @@ void CMD_Handle_GSTA(const tsXParsedData *parsedData, U08 useTCP){
         /* [04] */ XBuffer_AddInt(xSendMsg, xSL.isError, COMMA);
         /* [05] */ XBuffer_AddString(xSendMsg, GetErrorCode_char(), COMMA);
         /* [06] */ XBuffer_AddInt(xSendMsg, xSL.Decapper.isGripCap, COMMA);
-        /* [07] */ XBuffer_AddInt(xSendMsg, xSL.Decapper.isGripBody, NO_COMMA);
+        /* [07] */ XBuffer_AddInt(xSendMsg, xSL.Decapper.isGripBody, COMMA);
+        /* [08] */ XBuffer_AddInt(xSendMsg, xSL.Decapper.isVialDetect, NO_COMMA);
         //  ==============================================================================
     }
     else {
@@ -370,6 +502,7 @@ void CMD_Handle_Print_SL(const tsXParsedData *parsedData, U08 useTCP) {
         xprintf("\t[ xSL.Decapper ]");
         xprintf("\t  %-42s : %10d", "xSL.Decapper.isGripCap", xSL.Decapper.isGripCap);
         xprintf("\t  %-42s : %10d", "xSL.Decapper.isGripBody", xSL.Decapper.isGripBody);
+        xprintf("\t  %-42s : %10d", "xSL.Decapper.isVialDetect", xSL.Decapper.isVialDetect);
         xprintf("\t  %-42s : %10d", "xSL.Decapper.Z_HL_isError", xSL.Decapper.Z_HL_isError);
         xprintf("\t  %-42s : %10d", "xSL.Decapper.Y_FB_isError", xSL.Decapper.Y_FB_isError);
         xprintf("\t  %-42s : %10d", "xSL.Decapper.CT_Cap_Grip_isError", xSL.Decapper.CT_Cap_Grip_isError);
@@ -499,6 +632,8 @@ static int RPL_SetParameter(int index, const tsXParsedData *parsedData)
 {
     int value_i;
     float value_f;
+    S32 value_z;   /* Z 항목: mm로 받아 ZMm_ParamToPulse()로 바꾼 pulse 값(2026-11-26) */
+    S32 value_r;   /* R 리미트·속도·가속도: 바퀴로 받아 RTurn_ParamToPulse()로 바꾼 pulse 값(2026-11-26) */
 
     switch (index)
     {
@@ -580,39 +715,40 @@ static int RPL_SetParameter(int index, const tsXParsedData *parsedData)
         return YES;
 
     case RPL_SET_DECAP_LIMIT_POS_Z:
-        if (GetParamInt(parsedData, 1, &value_i) == NO || value_i < 0)
+        if (!ZMm_ParamToPulse(parsedData, 1, CMD_WIDE_LIMIT, &value_z) || value_z < 0)
             return NO;
-        xPL.Decapper.Limit_PosZ = (S32)value_i;
+        xPL.Decapper.Limit_PosZ = value_z;
         return YES;
 
+    /* 2026-11-26: R 리미트·가속도·속도는 바퀴, 바퀴/s², 바퀴/s로 받아 ×R_PULSE_PER_REV pulse로 저장한다. */
     case RPL_SET_DECAP_LIMIT_POS_R:
-        if (GetParamInt(parsedData, 1, &value_i) == NO || value_i < 0)
+        if (!RTurn_ParamToPulse(parsedData, 1, CMD_WIDE_LIMIT, &value_r) || value_r < 0)
             return NO;
-        xPL.Decapper.Limit_PosR = (S32)value_i;
+        xPL.Decapper.Limit_PosR = value_r;
         return YES;
 
     case RPL_SET_DECAP_SW_NEG_LIMIT_Z:
-        if (GetParamInt(parsedData, 1, &value_i) == NO || value_i < -8388608 || value_i >= xPL.Decapper.SwPosLimit[aZ])
+        if (!ZMm_ParamToPulse(parsedData, 1, CMD_COORD_LIMIT, &value_z) || value_z >= xPL.Decapper.SwPosLimit[aZ])
             return NO;
-        xPL.Decapper.SwNegLimit[aZ] = (S32)value_i;
+        xPL.Decapper.SwNegLimit[aZ] = value_z;
         return YES;
 
     case RPL_SET_DECAP_SW_POS_LIMIT_Z:
-        if (GetParamInt(parsedData, 1, &value_i) == NO || value_i > 8388607 || value_i <= xPL.Decapper.SwNegLimit[aZ])
+        if (!ZMm_ParamToPulse(parsedData, 1, CMD_COORD_LIMIT, &value_z) || value_z <= xPL.Decapper.SwNegLimit[aZ])
             return NO;
-        xPL.Decapper.SwPosLimit[aZ] = (S32)value_i;
+        xPL.Decapper.SwPosLimit[aZ] = value_z;
         return YES;
 
     case RPL_SET_DECAP_SW_NEG_LIMIT_R:
-        if (GetParamInt(parsedData, 1, &value_i) == NO || value_i < -8388608 || value_i >= xPL.Decapper.SwPosLimit[aR])
+        if (!RTurn_ParamToPulse(parsedData, 1, CMD_COORD_LIMIT, &value_r) || value_r >= xPL.Decapper.SwPosLimit[aR])
             return NO;
-        xPL.Decapper.SwNegLimit[aR] = (S32)value_i;
+        xPL.Decapper.SwNegLimit[aR] = value_r;
         return YES;
 
     case RPL_SET_DECAP_SW_POS_LIMIT_R:
-        if (GetParamInt(parsedData, 1, &value_i) == NO || value_i > 8388607 || value_i <= xPL.Decapper.SwNegLimit[aR])
+        if (!RTurn_ParamToPulse(parsedData, 1, CMD_COORD_LIMIT, &value_r) || value_r <= xPL.Decapper.SwNegLimit[aR])
             return NO;
-        xPL.Decapper.SwPosLimit[aR] = (S32)value_i;
+        xPL.Decapper.SwPosLimit[aR] = value_r;
         return YES;
 
     case RPL_SET_DECAP_SOFT_LIMIT_ENABLE:
@@ -621,52 +757,65 @@ static int RPL_SetParameter(int index, const tsXParsedData *parsedData)
         xPL.Decapper.SoftLimitEnable = (U8)value_i;
         return YES;
 
+    /* 2026-11-26: Z 가속도·속도·위치는 mm/s², mm/s, mm로 받아 ×Z_PULSE_PER_MM pulse로 저장한다. 예) PL 52,30 → 24000 pulse */
     case RPL_SET_DECAP_Z_ACC:
-        if (GetParamInt(parsedData, 1, &value_i) == NO || value_i <= 0)
+        if (!ZMm_ParamToPulse(parsedData, 1, CMD_WIDE_LIMIT, &value_z) || value_z <= 0)
             return NO;
-        xPL.Decapper.ZDecapAcc = (U32)value_i;
+        xPL.Decapper.ZDecapAcc = (U32)value_z;
         return YES;
 
     case RPL_SET_DECAP_Z_VEL:
-        if (GetParamInt(parsedData, 1, &value_i) == NO)
+        if (!ZMm_ParamToPulse(parsedData, 1, CMD_WIDE_LIMIT, &value_z))
             return NO;
-        xPL.Decapper.ZDecapVel = (S32)value_i;
+        xPL.Decapper.ZDecapVel = value_z;
         return YES;
 
     case RPL_SET_DECAP_Z_CAP_UP_POS:
-        if (GetParamInt(parsedData, 1, &value_i) == NO)
+        if (!ZMm_ParamToPulse(parsedData, 1, CMD_COORD_LIMIT, &value_z))
             return NO;
-        xPL.Decapper.ZCap_UpPos = (S32)value_i;
+        xPL.Decapper.ZCap_UpPos = value_z;
         return YES;
 
     case RPL_SET_DECAP_Z_CAP_SIDE_POS:
-        if (GetParamInt(parsedData, 1, &value_i) == NO)
+        if (!ZMm_ParamToPulse(parsedData, 1, CMD_COORD_LIMIT, &value_z))
             return NO;
-        xPL.Decapper.ZCap_SidePos = (S32)value_i;
+        xPL.Decapper.ZCap_SidePos = value_z;
         return YES;
 
     case RPL_SET_DECAP_Z_ORIGIN_POS:
-        if (GetParamInt(parsedData, 1, &value_i) == NO)
+        if (!ZMm_ParamToPulse(parsedData, 1, CMD_COORD_LIMIT, &value_z))
             return NO;
-        xPL.Decapper.ZCap_Origin_Position = (S32)value_i;
+        xPL.Decapper.ZCap_Origin_Position = value_z;
         return YES;
 
     case RPL_SET_DECAP_R_ACC:
-        if (GetParamInt(parsedData, 1, &value_i) == NO || value_i <= 0)
+        if (!RTurn_ParamToPulse(parsedData, 1, CMD_WIDE_LIMIT, &value_r) || value_r <= 0)
             return NO;
-        xPL.Decapper.RDecapAcc = (U32)value_i;
+        xPL.Decapper.RDecapAcc = (U32)value_r;
         return YES;
 
     case RPL_SET_DECAP_R_VEL:
-        if (GetParamInt(parsedData, 1, &value_i) == NO)
+        if (!RTurn_ParamToPulse(parsedData, 1, CMD_WIDE_LIMIT, &value_r))
             return NO;
-        xPL.Decapper.RDecapVel = (S32)value_i;
+        xPL.Decapper.RDecapVel = value_r;
         return YES;
 
-    case RPL_SET_DECAP_R_POS:
-        if (GetParamInt(parsedData, 1, &value_i) == NO)
+    case RPL_SET_DECAP_R_POS: {
+        /* 2026-11-26: 회전수(0.1바퀴 단위)로 받아 pulse로 저장한다. 예) PL 57,2.5 → 576000 pulse */
+        float turns;
+        S32 pulse;
+        if (GetParamFloat(parsedData, 1, &turns) == NO || !RDecap_TurnsToPulse(turns, &pulse))
             return NO;
-        xPL.Decapper.RDecapPos = (S32)value_i;
+        xPL.Decapper.RDecapPos = pulse;
+        return YES;
+    }
+
+    case RPL_SET_DECAP_CAP_R_CUR_PERCENT:
+        /* 2026-11-27: CAP R 회전 전류 = PL RunCur[R] × 값 %. 정수 10~100, 예비 칸 ForDebug에 저장(CDecap.h 참고) */
+        if (GetParamInt(parsedData, 1, &value_i) == NO ||
+            value_i < CAP_R_CUR_PERCENT_MIN || value_i > CAP_R_CUR_PERCENT_MAX)
+            return NO;
+        xPL.Decapper.ForDebug[PL_DEBUG_CAP_R_CUR_PERCENT] = value_i;
         return YES;
 
     default:
@@ -719,25 +868,36 @@ static void RPL_GetParameter(void) {
             xPL.Decapper.SoftLimitEnable ? "ON" : "OFF");
 
     xprintf("\t  [ Motion Limit ]");
-    xprintf("\t  %-42s : %10ld pulse", "xPL.Decapper.Limit_PosZ", (long)xPL.Decapper.Limit_PosZ);
-    xprintf("\t  %-42s : %10ld pulse", "xPL.Decapper.Limit_PosR", (long)xPL.Decapper.Limit_PosR);
-    xprintf("\t  %-42s : %10ld pulse", "xPL.Decapper.SwNegLimit[Z]", (long)xPL.Decapper.SwNegLimit[aZ]);
-    xprintf("\t  %-42s : %10ld pulse", "xPL.Decapper.SwPosLimit[Z]", (long)xPL.Decapper.SwPosLimit[aZ]);
-    xprintf("\t  %-42s : %10ld pulse", "xPL.Decapper.SwNegLimit[R]", (long)xPL.Decapper.SwNegLimit[aR]);
-    xprintf("\t  %-42s : %10ld pulse", "xPL.Decapper.SwPosLimit[R]", (long)xPL.Decapper.SwPosLimit[aR]);
+    /* Z 값은 mm(2026-11-26, Z_PULSE_PER_MM), 괄호 안은 내부 pulse */
+    xprintf("\t  %-42s : %10.3f mm (%ld pulse)", "xPL.Decapper.Limit_PosZ",
+            (double)xPL.Decapper.Limit_PosZ / Z_PULSE_PER_MM, (long)xPL.Decapper.Limit_PosZ);
+    xprintf("\t  %-42s : %10.4f turn (%ld pulse)", "xPL.Decapper.Limit_PosR",
+            (double)xPL.Decapper.Limit_PosR / R_PULSE_PER_REV, (long)xPL.Decapper.Limit_PosR);
+    xprintf("\t  %-42s : %10.3f mm (%ld pulse)", "xPL.Decapper.SwNegLimit[Z]",
+            (double)xPL.Decapper.SwNegLimit[aZ] / Z_PULSE_PER_MM, (long)xPL.Decapper.SwNegLimit[aZ]);
+    xprintf("\t  %-42s : %10.3f mm (%ld pulse)", "xPL.Decapper.SwPosLimit[Z]",
+            (double)xPL.Decapper.SwPosLimit[aZ] / Z_PULSE_PER_MM, (long)xPL.Decapper.SwPosLimit[aZ]);
+    xprintf("\t  %-42s : %10.4f turn (%ld pulse)", "xPL.Decapper.SwNegLimit[R]",
+            (double)xPL.Decapper.SwNegLimit[aR] / R_PULSE_PER_REV, (long)xPL.Decapper.SwNegLimit[aR]);
+    xprintf("\t  %-42s : %10.4f turn (%ld pulse)", "xPL.Decapper.SwPosLimit[R]",
+            (double)xPL.Decapper.SwPosLimit[aR] / R_PULSE_PER_REV, (long)xPL.Decapper.SwPosLimit[aR]);
 
     xprintf("\t  [ Z Capping / Decapping ]");
-    xprintf("\t  %-42s : %10lu pulse/s^2", "xPL.Decapper.ZDecapAcc", (unsigned long)xPL.Decapper.ZDecapAcc);
-    xprintf("\t  %-42s : %10ld pulse/s", "xPL.Decapper.ZDecapVel", (long)xPL.Decapper.ZDecapVel);
-    xprintf("\t  %-42s : %10ld pulse", "xPL.Decapper.ZCap_UpPos", (long)xPL.Decapper.ZCap_UpPos);
-    xprintf("\t  %-42s : %10ld pulse", "xPL.Decapper.ZCap_SidePos", (long)xPL.Decapper.ZCap_SidePos);
-    xprintf("\t  %-42s : %10ld pulse", "xPL.Decapper.ZCap_Origin_Position",
-            (long)xPL.Decapper.ZCap_Origin_Position);
+    xprintf("\t  %-42s : %10.3f mm/s^2", "xPL.Decapper.ZDecapAcc", (double)xPL.Decapper.ZDecapAcc / Z_PULSE_PER_MM);
+    xprintf("\t  %-42s : %10.3f mm/s", "xPL.Decapper.ZDecapVel", (double)xPL.Decapper.ZDecapVel / Z_PULSE_PER_MM);
+    xprintf("\t  %-42s : %10.3f mm (%ld pulse)", "xPL.Decapper.ZCap_UpPos",
+            (double)xPL.Decapper.ZCap_UpPos / Z_PULSE_PER_MM, (long)xPL.Decapper.ZCap_UpPos);
+    xprintf("\t  %-42s : %10.3f mm (%ld pulse)", "xPL.Decapper.ZCap_SidePos",
+            (double)xPL.Decapper.ZCap_SidePos / Z_PULSE_PER_MM, (long)xPL.Decapper.ZCap_SidePos);
+    xprintf("\t  %-42s : %10.3f mm (%ld pulse)", "xPL.Decapper.ZCap_Origin_Position",
+            (double)xPL.Decapper.ZCap_Origin_Position / Z_PULSE_PER_MM, (long)xPL.Decapper.ZCap_Origin_Position);
 
     xprintf("\t  [ R Capping / Decapping ]");
-    xprintf("\t  %-42s : %10lu pulse/s^2", "xPL.Decapper.RDecapAcc", (unsigned long)xPL.Decapper.RDecapAcc);
-    xprintf("\t  %-42s : %10ld pulse/s", "xPL.Decapper.RDecapVel", (long)xPL.Decapper.RDecapVel);
-    xprintf("\t  %-42s : %10ld pulse", "xPL.Decapper.RDecapPos", (long)xPL.Decapper.RDecapPos);
+    xprintf("\t  %-42s : %10.6f turn/s^2", "xPL.Decapper.RDecapAcc", (double)xPL.Decapper.RDecapAcc / R_PULSE_PER_REV);
+    xprintf("\t  %-42s : %10.6f turn/s", "xPL.Decapper.RDecapVel", (double)xPL.Decapper.RDecapVel / R_PULSE_PER_REV);
+    xprintf("\t  %-42s : %10.1f turn (%ld pulse)", "xPL.Decapper.RDecapPos",
+            (double)xPL.Decapper.RDecapPos / (double)R_PULSE_PER_REV, (long)xPL.Decapper.RDecapPos);
+    xprintf("\t  %-42s : %10d %%", "CAP R current (of RunCur[R])", CAP_R_CUR_PERCENT_OF(&xPL.Decapper));
     xprintf("\t======================================================================");
     xcprintf(ANSI_TX_ORG);
 }
@@ -802,45 +962,51 @@ static void RPL_PrintHelp(void){
             RPL_SET_DECAP_STOP_CUR_RATE_R, "xPL.Decapper.StopCurRate[R]", xPL.Decapper.StopCurRate[aR]);
     xprintf("\t  [%2d] %-51s : %8d : int, > 0",
             RPL_SET_DECAP_STEP_RESOLUTION, "xPL.Decapper.StepResolution", xPL.Decapper.StepResolution);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse",
-            RPL_SET_DECAP_LIMIT_POS_Z, "xPL.Decapper.Limit_PosZ", (long)xPL.Decapper.Limit_PosZ);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse",
-            RPL_SET_DECAP_LIMIT_POS_R, "xPL.Decapper.Limit_PosR", (long)xPL.Decapper.Limit_PosR);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse",
-            RPL_SET_DECAP_SW_NEG_LIMIT_Z, "xPL.Decapper.SwNegLimit[Z]", (long)xPL.Decapper.SwNegLimit[aZ]);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse",
-            RPL_SET_DECAP_SW_POS_LIMIT_Z, "xPL.Decapper.SwPosLimit[Z]", (long)xPL.Decapper.SwPosLimit[aZ]);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse",
-            RPL_SET_DECAP_SW_NEG_LIMIT_R, "xPL.Decapper.SwNegLimit[R]", (long)xPL.Decapper.SwNegLimit[aR]);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse",
-            RPL_SET_DECAP_SW_POS_LIMIT_R, "xPL.Decapper.SwPosLimit[R]", (long)xPL.Decapper.SwPosLimit[aR]);
+    xprintf("\t  [%2d] %-51s : %8.3f : mm",
+            RPL_SET_DECAP_LIMIT_POS_Z, "xPL.Decapper.Limit_PosZ", (double)xPL.Decapper.Limit_PosZ / Z_PULSE_PER_MM);
+    xprintf("\t  [%2d] %-51s : %8.4f : turn",
+            RPL_SET_DECAP_LIMIT_POS_R, "xPL.Decapper.Limit_PosR", (double)xPL.Decapper.Limit_PosR / R_PULSE_PER_REV);
+    xprintf("\t  [%2d] %-51s : %8.3f : mm",
+            RPL_SET_DECAP_SW_NEG_LIMIT_Z, "xPL.Decapper.SwNegLimit[Z]", (double)xPL.Decapper.SwNegLimit[aZ] / Z_PULSE_PER_MM);
+    xprintf("\t  [%2d] %-51s : %8.3f : mm",
+            RPL_SET_DECAP_SW_POS_LIMIT_Z, "xPL.Decapper.SwPosLimit[Z]", (double)xPL.Decapper.SwPosLimit[aZ] / Z_PULSE_PER_MM);
+    xprintf("\t  [%2d] %-51s : %8.4f : turn",
+            RPL_SET_DECAP_SW_NEG_LIMIT_R, "xPL.Decapper.SwNegLimit[R]", (double)xPL.Decapper.SwNegLimit[aR] / R_PULSE_PER_REV);
+    xprintf("\t  [%2d] %-51s : %8.4f : turn",
+            RPL_SET_DECAP_SW_POS_LIMIT_R, "xPL.Decapper.SwPosLimit[R]", (double)xPL.Decapper.SwPosLimit[aR] / R_PULSE_PER_REV);
     xprintf("\t  [%2d] %-51s : %8u : U8, 0/1",
             RPL_SET_DECAP_SOFT_LIMIT_ENABLE, "xPL.Decapper.SoftLimitEnable",
             (unsigned int)xPL.Decapper.SoftLimitEnable);
-    xprintf("\t  [%2d] %-51s : %8lu : U32, pulse/s^2",
-            RPL_SET_DECAP_Z_ACC, "xPL.Decapper.ZDecapAcc", (unsigned long)xPL.Decapper.ZDecapAcc);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse/s",
-            RPL_SET_DECAP_Z_VEL, "xPL.Decapper.ZDecapVel", (long)xPL.Decapper.ZDecapVel);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse",
-            RPL_SET_DECAP_Z_CAP_UP_POS, "xPL.Decapper.ZCap_UpPos", (long)xPL.Decapper.ZCap_UpPos);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse",
-            RPL_SET_DECAP_Z_CAP_SIDE_POS, "xPL.Decapper.ZCap_SidePos", (long)xPL.Decapper.ZCap_SidePos);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse",
+    xprintf("\t  [%2d] %-51s : %8.3f : mm/s^2",
+            RPL_SET_DECAP_Z_ACC, "xPL.Decapper.ZDecapAcc", (double)xPL.Decapper.ZDecapAcc / Z_PULSE_PER_MM);
+    xprintf("\t  [%2d] %-51s : %8.3f : mm/s",
+            RPL_SET_DECAP_Z_VEL, "xPL.Decapper.ZDecapVel", (double)xPL.Decapper.ZDecapVel / Z_PULSE_PER_MM);
+    xprintf("\t  [%2d] %-51s : %8.3f : mm",
+            RPL_SET_DECAP_Z_CAP_UP_POS, "xPL.Decapper.ZCap_UpPos", (double)xPL.Decapper.ZCap_UpPos / Z_PULSE_PER_MM);
+    xprintf("\t  [%2d] %-51s : %8.3f : mm",
+            RPL_SET_DECAP_Z_CAP_SIDE_POS, "xPL.Decapper.ZCap_SidePos", (double)xPL.Decapper.ZCap_SidePos / Z_PULSE_PER_MM);
+    xprintf("\t  [%2d] %-51s : %8.3f : mm",
             RPL_SET_DECAP_Z_ORIGIN_POS, "xPL.Decapper.ZCap_Origin_Position",
-            (long)xPL.Decapper.ZCap_Origin_Position);
-    xprintf("\t  [%2d] %-51s : %8lu : U32, pulse/s^2",
-            RPL_SET_DECAP_R_ACC, "xPL.Decapper.RDecapAcc", (unsigned long)xPL.Decapper.RDecapAcc);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse/s",
-            RPL_SET_DECAP_R_VEL, "xPL.Decapper.RDecapVel", (long)xPL.Decapper.RDecapVel);
-    xprintf("\t  [%2d] %-51s : %8ld : S32, pulse",
-            RPL_SET_DECAP_R_POS, "xPL.Decapper.RDecapPos (DECAP abs; CAP=0)", (long)xPL.Decapper.RDecapPos);
+            (double)xPL.Decapper.ZCap_Origin_Position / Z_PULSE_PER_MM);
+    xprintf("\t  [%2d] %-51s : %8.6f : turn/s^2",
+            RPL_SET_DECAP_R_ACC, "xPL.Decapper.RDecapAcc", (double)xPL.Decapper.RDecapAcc / R_PULSE_PER_REV);
+    xprintf("\t  [%2d] %-51s : %8.6f : turn/s",
+            RPL_SET_DECAP_R_VEL, "xPL.Decapper.RDecapVel", (double)xPL.Decapper.RDecapVel / R_PULSE_PER_REV);
+    xprintf("\t  [%2d] %-51s : %8.1f : turn, 0.1 step (+/-35, CAP +1)",
+            RPL_SET_DECAP_R_POS, "xPL.Decapper.RDecapPos (DECAP abs; CAP=0)",
+            (double)xPL.Decapper.RDecapPos / (double)R_PULSE_PER_REV);
+    xprintf("\t  [%2d] %-51s : %8d : int, %d~%d %% (CAP R rotation)",
+            RPL_SET_DECAP_CAP_R_CUR_PERCENT, "CAP R current (of RunCur[R])",
+            CAP_R_CUR_PERCENT_OF(&xPL.Decapper), CAP_R_CUR_PERCENT_MIN, CAP_R_CUR_PERCENT_MAX);
 
     xprintf("\t----------------------------------------------------------------------");
     xprintf("\tExample:");
     xprintf("\t  PL %d,70.0      -> CPU overheat criteria = 70.0 degC", RPL_SET_DG_CPU_TEMP_OVERHEAT);
-    xprintf("\t  PL %d,20000     -> Z decapper velocity = 20000 pulse/s", RPL_SET_DECAP_Z_VEL);
-    xprintf("\t  PL %d,115200    -> Z cap upper position = 115200 pulse", RPL_SET_DECAP_Z_CAP_UP_POS);
+    xprintf("\t  PL %d,12.5      -> Z decapper velocity = 12.5 mm/s (x%d pulse)", RPL_SET_DECAP_Z_VEL, Z_PULSE_PER_MM);
+    xprintf("\t  PL %d,30        -> Z cap upper position = 30 mm", RPL_SET_DECAP_Z_CAP_UP_POS);
     xprintf("\t  PL %d,1         -> Soft limit enable", RPL_SET_DECAP_SOFT_LIMIT_ENABLE);
+    xprintf("\t  PL %d,2.5       -> R DECAP rotation = 2.5 turns", RPL_SET_DECAP_R_POS);
+    xprintf("\t  PL %d,50        -> CAP R current = 50 %% of RunCur[R]", RPL_SET_DECAP_CAP_R_CUR_PERCENT);
     xcprintf(ANSI_TX_LightYellow);
     xprintf("\t======================================================================");
     xcprintf(ANSI_TX_ORG);
@@ -932,20 +1098,26 @@ void CMD_Handle_ORIGIN(const tsXParsedData *parsedData, U08 useTCP) {
 }
 
 /**
- * @brief MOVE의 상대/절대 모드(R/A), 축(Z/R), pulse 값을 확인하여 CD에 저장하고 요청한다.
- * 상대 모드의 pulse는 증분, 절대 모드는 좌표이다. 최종 범위 검사는 실제 이동 발행 단계에서 수행한다.
+ * @brief MOVE의 상대/절대 모드(R/A), 축(Z/R), 값(Z mm, R 회전수)을 pulse로 바꿔 CD에 저장하고 요청한다.
+ * 상대 모드의 값은 증분, 절대 모드는 좌표이다. 최종 범위 검사는 실제 이동 발행 단계에서 수행한다.
  */
 void CMD_Handle_MOVE(const tsXParsedData *parsedData, U08 useTCP) {
-    int mode;
-    int axis;
-    int pulse;
+    int mode = 0;
+    int axis = 0;
+    S32 pulse = 0;
 
-    if ((parsedData->ParamCount == 3) &&
+    bool valid = (parsedData->ParamCount == 3) &&
         (GetParamInt(parsedData, 0, &mode) == YES) &&
         (GetParamInt(parsedData, 1, &axis) == YES) &&
-        (GetParamInt(parsedData, 2, &pulse) == YES) &&
         ((mode == 'R') || (mode == 'A')) &&
-        ((axis == 'Z') || (axis == 'R'))) {
+        ((axis == 'Z') || (axis == 'R'));
+    /* 2026-11-26: Z는 mm(×Z_PULSE_PER_MM), R은 회전수(×R_PULSE_PER_REV)로 받는다. 예) MOVE A Z 30, MOVE R R 2.5 */
+    if (valid) {
+        valid = axis == 'Z' ? ZMm_ParamToPulse(parsedData, 2, CMD_COORD_LIMIT, &pulse)
+                            : RTurn_ParamToPulse(parsedData, 2, CMD_COORD_LIMIT, &pulse);
+    }
+
+    if (valid) {
         if (CMD_RejectIfDecapperBusy())
             return;
 
@@ -960,7 +1132,7 @@ void CMD_Handle_MOVE(const tsXParsedData *parsedData, U08 useTCP) {
 
         taskENTER_CRITICAL();
         bool accepted = CDecap_TryRequestAction(action);
-        if (accepted) xCD.Decapper.Motor_TargetPos[channel] = (S32)pulse;
+        if (accepted) xCD.Decapper.Motor_TargetPos[channel] = pulse;
         taskEXIT_CRITICAL();
         if (!accepted) {
             XBuffer_AddString(xSendMsg, "BUSY", NO_COMMA);
@@ -1111,8 +1283,9 @@ void CMD_Handle_RPOS(const tsXParsedData *p, U08 comm) {
         gRDecapPosPendingValue = r;
         gRDecapPosSavePending = true;
     }
-    if (captureZ) XBuffer_AddInt(xSendMsg, z, captureR ? COMMA : NO_COMMA);
-    if (captureR) XBuffer_AddInt(xSendMsg, r, NO_COMMA);
+    /* 2026-11-26: 응답은 Z mm, R 회전수. SAVE용 후보(gZCapUpPosPendingValue 등)는 pulse 그대로다. */
+    if (captureZ) ZMm_AddValue(z, captureR ? COMMA : NO_COMMA);
+    if (captureR) RTurn_AddValue(r, 4, NO_COMMA);
 }
 
 /* Schema 1 responses are compact command-prefixed CSV on every command transport. */
@@ -1139,7 +1312,9 @@ void CMD_Handle_GPOS(const tsXParsedData *p, U08 comm) {
     S32 position = CDecap_GetAxisPosition(axis == 'Z' ? aZ : aR); /* 앱 좌표(Z 아래 = +) */
     xSemaphoreGive(xMutex_DecapperMotion);
     XBuffer_AddString(xSendMsg, axis == 'Z' ? "Z" : "R", COMMA);
-    XBuffer_AddInt(xSendMsg, position, NO_COMMA);
+    /* 2026-11-26: Z는 mm, R은 회전수로 응답한다. */
+    if (axis == 'Z') ZMm_AddValue(position, NO_COMMA);
+    else RTurn_AddValue(position, 4, NO_COMMA);
 }
 
 static void API_AddParamFloat(float value) {
@@ -1154,7 +1329,7 @@ void CMD_Handle_PGET(const tsXParsedData *p, U08 comm) {
         XBuffer_AddString(xSendMsg,"INVALID",NO_COMMA); return;
     }
     int idx=p->Params[0].value._int;
-    if (idx<RPL_SET_DECAP_RUN_CUR_Z || idx>RPL_SET_DECAP_R_POS) {
+    if (idx<RPL_SET_DECAP_RUN_CUR_Z || idx>RPL_SET_DECAP_CAP_R_CUR_PERCENT) {
         XBuffer_AddString(xSendMsg,"UNSUPPORTED",NO_COMMA); return;
     }
     XBuffer_AddInt(xSendMsg,idx,COMMA);
@@ -1166,33 +1341,46 @@ void CMD_Handle_PGET(const tsXParsedData *p, U08 comm) {
         case 4: XBuffer_AddInt(xSendMsg, xPL.Decapper.StopCurRate[aZ], NO_COMMA); break;
         case 5: XBuffer_AddInt(xSendMsg, xPL.Decapper.StopCurRate[aR], NO_COMMA); break;
         case 6: XBuffer_AddInt(xSendMsg, xPL.Decapper.StepResolution, NO_COMMA); break;
-        case 7: XBuffer_AddInt(xSendMsg, xPL.Decapper.Limit_PosZ, NO_COMMA); break;
-        case 8: XBuffer_AddInt(xSendMsg, xPL.Decapper.Limit_PosR, NO_COMMA); break;
-        case 9: XBuffer_AddInt(xSendMsg, xPL.Decapper.SwNegLimit[aZ], NO_COMMA); break;
-        case 10: XBuffer_AddInt(xSendMsg, xPL.Decapper.SwPosLimit[aZ], NO_COMMA); break;
-        case 11: XBuffer_AddInt(xSendMsg, xPL.Decapper.SwNegLimit[aR], NO_COMMA); break;
-        case 12: XBuffer_AddInt(xSendMsg, xPL.Decapper.SwPosLimit[aR], NO_COMMA); break;
+        /* 2026-11-26: Z 항목(7, 9, 10, 14~18)은 mm·mm/s·mm/s²로 응답한다(ZMm_AddValue). */
+        case 7: ZMm_AddValue(xPL.Decapper.Limit_PosZ, NO_COMMA); break;
+        case 8: RTurn_AddValue(xPL.Decapper.Limit_PosR, 6, NO_COMMA); break;   /* R 리미트·속도·가속도(8, 11, 12, 19, 20)는 바퀴 단위 */
+        case 9: ZMm_AddValue(xPL.Decapper.SwNegLimit[aZ], NO_COMMA); break;
+        case 10: ZMm_AddValue(xPL.Decapper.SwPosLimit[aZ], NO_COMMA); break;
+        case 11: RTurn_AddValue(xPL.Decapper.SwNegLimit[aR], 6, NO_COMMA); break;
+        case 12: RTurn_AddValue(xPL.Decapper.SwPosLimit[aR], 6, NO_COMMA); break;
         case 13: XBuffer_AddInt(xSendMsg, xPL.Decapper.SoftLimitEnable, NO_COMMA); break;
-        case 14: XBuffer_AddInt(xSendMsg, xPL.Decapper.ZDecapAcc, NO_COMMA); break;
-        case 15: XBuffer_AddInt(xSendMsg, xPL.Decapper.ZDecapVel, NO_COMMA); break;
-        case 16: XBuffer_AddInt(xSendMsg, xPL.Decapper.ZCap_UpPos, NO_COMMA); break;
-        case 17: XBuffer_AddInt(xSendMsg, xPL.Decapper.ZCap_SidePos, NO_COMMA); break;
-        case 18: XBuffer_AddInt(xSendMsg, xPL.Decapper.ZCap_Origin_Position, NO_COMMA); break;
-        case 19: XBuffer_AddInt(xSendMsg, xPL.Decapper.RDecapAcc, NO_COMMA); break;
-        case 20: XBuffer_AddInt(xSendMsg, xPL.Decapper.RDecapVel, NO_COMMA); break;
-        case 21: XBuffer_AddInt(xSendMsg, xPL.Decapper.RDecapPos, NO_COMMA); break;
+        case 14: ZMm_AddValue((S32)xPL.Decapper.ZDecapAcc, NO_COMMA); break;
+        case 15: ZMm_AddValue(xPL.Decapper.ZDecapVel, NO_COMMA); break;
+        case 16: ZMm_AddValue(xPL.Decapper.ZCap_UpPos, NO_COMMA); break;
+        case 17: ZMm_AddValue(xPL.Decapper.ZCap_SidePos, NO_COMMA); break;
+        case 18: ZMm_AddValue(xPL.Decapper.ZCap_Origin_Position, NO_COMMA); break;
+        case 19: RTurn_AddValue((S32)xPL.Decapper.RDecapAcc, 6, NO_COMMA); break;
+        case 20: RTurn_AddValue(xPL.Decapper.RDecapVel, 6, NO_COMMA); break;
+        case 21: RDecap_AddTurns(xPL.Decapper.RDecapPos); break; /* 2026-11-26: 회전수(0.1바퀴) */
+        case 22: XBuffer_AddInt(xSendMsg, CAP_R_CUR_PERCENT_OF(&xPL.Decapper), NO_COMMA); break; /* 2026-11-27: CAP R 전류 % */
     }
 }
 
 void CMD_Handle_TEACH(const tsXParsedData *p, U08 comm) {
-    if (p->ParamCount!=2 || p->Params[0].type!=PARAM_TYPE_INT || p->Params[1].type!=PARAM_TYPE_INT) {
+    if (p->ParamCount!=2 || p->Params[0].type!=PARAM_TYPE_INT) {
         XBuffer_AddString(xSendMsg,"INVALID",NO_COMMA); return;
     }
-    int idx=p->Params[0].value._int, value=p->Params[1].value._int;
+    int idx=p->Params[0].value._int;
+    S32 value=0;
     bool isZ=idx==RPL_SET_DECAP_Z_CAP_UP_POS || idx==RPL_SET_DECAP_Z_CAP_SIDE_POS || idx==RPL_SET_DECAP_Z_ORIGIN_POS;
 
     if (!isZ && idx!=RPL_SET_DECAP_R_POS) {
         XBuffer_AddString(xSendMsg,"UNSUPPORTED",NO_COMMA); return;
+    }
+    if (isZ) {
+        /* 2026-11-26: Z 위치는 mm(×Z_PULSE_PER_MM), 예) TEACH 52,30 → 24000 pulse */
+        if (!ZMm_ParamToPulse(p,1,CMD_COORD_LIMIT,&value)) { XBuffer_AddString(xSendMsg,"INVALID",NO_COMMA); return; }
+    } else {
+        /* 2026-11-26: R DECAP 위치는 회전수(0.1바퀴 단위), 예) TEACH 57,2.5 */
+        float turns;
+        if (GetParamFloat(p,1,&turns)==NO || !RDecap_TurnsToPulse(turns,&value)) {
+            XBuffer_AddString(xSendMsg,"INVALID",NO_COMMA); return;
+        }
     }
     if (!CDecap_BeginMaintenance()) { XBuffer_AddString(xSendMsg,"BUSY",NO_COMMA); return; }
     if (!CDecap_IsValidTarget(isZ?aZ:aR,value)) {
@@ -1242,4 +1430,33 @@ void CMD_Handle_GLR(const tsXParsedData *p, U08 comm) {
     XBuffer_AddInt(xSendMsg,xCD.Decapper.phaseDecapCap,COMMA);
     XBuffer_AddInt(xSendMsg,CDecap_IsPaused(),COMMA);
     XBuffer_AddInt(xSendMsg,xSL.isBusy,NO_COMMA);
+}
+/**
+ * @brief 자동 DECAP/CAP 시작 시 CT(바이알) 미감지 횟수를 응답한다(2026-12-04).
+ * 응답: miss_count,check_count,ignore_mode. GDC 0은 두 횟수를 지운 뒤 같은 형식으로 응답한다.
+ * @note 횟수는 RAM 전용이라 전원을 끄면 0이 된다. ignore_mode는 LR CT 무시 모드(CTIGN, 2026-12-07)다.
+ */
+void CMD_Handle_GDC(const tsXParsedData *p, U08 comm) {
+    U32 miss, check;
+    if (p->ParamCount == 1 && p->Params[0].type == PARAM_TYPE_INT && p->Params[0].value._int == 0) {
+        CDecap_ResetCtDetectStats();
+    }
+    else if (!API_NoArgs(p)) return;
+    CDecap_GetCtDetectStats(&miss, &check);
+    XBuffer_AddUInt(xSendMsg,miss,COMMA);
+    XBuffer_AddUInt(xSendMsg,check,COMMA);
+    XBuffer_AddInt(xSendMsg,(int)CDecap_GetCtIgnore(),NO_COMMA);
+}
+/**
+ * @brief LR CT 무시 모드를 읽거나 바꾼다(2026-12-07, PC S/W Longrun 체크박스).
+ * CTIGN → 현재 값, CTIGN 0|1 → 바꾼 뒤 그 값. 동작 중에도 받으며 다음 LR 절반 시작부터 적용된다.
+ * @note 전원을 켜면 0. 단독 DECAP/CAP에는 적용되지 않는다.
+ */
+void CMD_Handle_CTIGN(const tsXParsedData *p, U08 comm) {
+    if (p->ParamCount == 1 && p->Params[0].type == PARAM_TYPE_INT &&
+        (p->Params[0].value._int == 0 || p->Params[0].value._int == 1)) {
+        CDecap_SetCtIgnore(p->Params[0].value._int == 1);
+    }
+    else if (!API_NoArgs(p)) return;
+    XBuffer_AddInt(xSendMsg,(int)CDecap_GetCtIgnore(),NO_COMMA);
 }

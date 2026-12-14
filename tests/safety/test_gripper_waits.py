@@ -21,7 +21,10 @@ if custom:
 code += "\n#define EXPECT_BODY_TICKS " + ("16" if custom else "100")
 code += "\n#define EXPECT_CAP_TICKS " + ("26" if custom else "100")
 code += "\n#define EXPECT_UPDWELL_TICKS 100"
-code += "\n#define EXPECT_ENGAGE_TICKS " + ("36" if custom else "100") + "\n"
+code += "\n#define EXPECT_ENGAGE_TICKS " + ("36" if custom else "100")
+code += "\n#define EXPECT_GRIP_TIMEOUT_TICKS 500"   # GRIP_SENSOR_TIMEOUT_MS 5000 ms / 10 ms
+code += "\n#define EXPECT_SETTLE_TICKS 200"   # BODY_RELEASE_Y_DELAY_MS 2000 ms / 10 ms (2026-12-04, 이전 1000 ms)
+code += "\n#define EXPECT_HOME_CAP_TICKS 150" + "\n"  # HOME_GRIP_RELEASE_WAIT_MS 1500 ms / 10 ms
 code += r'''
 static void prepare(void){
     outputs=0;reset();Step_StartTick=gTriggerCount;
@@ -109,35 +112,81 @@ int main(void){
         previousTime[SUB_CAPPING]=0;
         gTriggerCount=EXPECT_ENGAGE_TICKS-1;frame();
         CHECK("Cap grip minimum dwell delays rotation and Z movement",moveCount==0);
-        xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Open=1;
+        xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Close=1;
         gTriggerCount++;frame();
-        CHECK("Cap engagement keeps its existing dwell-only behavior",moveCount==2);
+        CHECK("Cap grip that closed empty (Close=1) blocks rotation and Z",moveCount==0 && !xSL.isError);
+        xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Close=0;frame();
+        CHECK("Cap held (Open=0 Close=0) starts the rotation and Z together",moveCount==2);
+        prepare();sPhase=variant?DFSM_UDECAP:DFSM_DECAP;xSL.isBusy=1;
+        CDecapping_Step=CDecapping_sData_Decapping;previousTime[SUB_CAPPING]=0;
+        xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Close=1;
+        gTriggerCount=EXPECT_ENGAGE_TICKS+EXPECT_GRIP_TIMEOUT_TICKS;frame();
+        CHECK("missing cap grip faults with E2872 before any rotation",errorCode==2872 && moveCount==0);
     }
-    /* 새 순서: 작업 후 Body를 먼저 풀고, 열림 확인 또는 최소 시간 뒤에만 Y 전진 */
+    /* 작업 후: Z 복귀까지 Body를 잡고 있다가 풀고, 해제 완료(열림 확인) 뒤 2초 더 기다려 Y 전진(2026-11-25, 2026-12-04부터 2초) */
     for(int variant=0;variant<2;variant++){
+        prepare();sPhase=variant?DFSM_DECAP:DFSM_CAP;xSL.isBusy=1;CDecapping_Step=CDecapping_Move_PrevZ;
+        outputs=(1u<<AIR_CT_BODY_GRIP_PIN);gTriggerCount=900;previousTime[SUB_CAP_UNGRIP_WAIT]=0;
+        xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Open=1;frame();
+        CHECK("Z return starts with the Body still gripped",moveCount==1 && lastMove.Axis==aZ && (outputs&(1u<<AIR_CT_BODY_GRIP_PIN)) && (outputs&3u)==0);
         prepare();sPhase=variant?DFSM_DECAP:DFSM_CAP;xSL.isBusy=1;CDecapping_Step=CDecapping_Move_PrevY;
         outputs=(1u<<AIR_CT_BODY_GRIP_PIN);gTriggerCount=1000;Step_StartTick=gTriggerCount;frame();
         CHECK("Z return complete releases the Body before any Y output",
               !(outputs&(1u<<AIR_CT_BODY_GRIP_PIN)) && (outputs&(1u<<AIR_CT_BODY_UNGRIP_PIN)) && (outputs&3u)==0);
-        gTriggerCount+=EXPECT_BODY_TICKS-1;frame();
-        CHECK("Y Forward waits for the Body release dwell",(outputs&3u)==0);
+        gTriggerCount+=EXPECT_BODY_TICKS;frame();
+        CHECK("Y Forward waits until the Body opening is confirmed",(outputs&3u)==0 && CDecapping_Step==CDecapping_Body_Release);
+        xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open=1;frame();
+        CHECK("Body opening confirmation starts the extra settle wait",(outputs&3u)==0 && CDecapping_Step==CDecapping_Body_Release_Settle);
+        gTriggerCount+=EXPECT_SETTLE_TICKS-1;frame();
+        CHECK("Y Forward waits the extra 2 s after the Body release",(outputs&3u)==0);
         gTriggerCount++;frame();
-        CHECK("Y Forward starts after the Body release dwell",(outputs&(1u<<Y_PIN_F_CONTROLLER)) && !(outputs&(1u<<Y_PIN_B_CONTROLLER)));
+        CHECK("Y Forward starts 2 s after the Body release completes",(outputs&(1u<<Y_PIN_F_CONTROLLER)) && !(outputs&(1u<<Y_PIN_B_CONTROLLER)));
         prepare();sPhase=variant?DFSM_DECAP:DFSM_CAP;xSL.isBusy=1;CDecapping_Step=CDecapping_Move_PrevY;
         gTriggerCount=1000;Step_StartTick=gTriggerCount;frame();
         xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open=1;frame();
-        CHECK("confirmed Body Open lets Y Forward start before the dwell",(outputs&(1u<<Y_PIN_F_CONTROLLER)) && !xSL.isError);
+        CHECK("confirmed Body Open still waits the extra 2 s before Y",(outputs&3u)==0 && CDecapping_Step==CDecapping_Body_Release_Settle);
+        gTriggerCount+=EXPECT_SETTLE_TICKS;frame();
+        CHECK("confirmed Body Open moves Y after the extra 2 s",(outputs&(1u<<Y_PIN_F_CONTROLLER)) && !xSL.isError);
+        prepare();sPhase=variant?DFSM_DECAP:DFSM_CAP;xSL.isBusy=1;CDecapping_Step=CDecapping_Move_PrevY;
+        gTriggerCount=1000;Step_StartTick=gTriggerCount;frame();
+        gTriggerCount+=EXPECT_BODY_TICKS+EXPECT_GRIP_TIMEOUT_TICKS-1;frame();
+        CHECK("Body release keeps waiting until its time limit",!xSL.isError && (outputs&3u)==0);
+        gTriggerCount++;frame();
+        CHECK("Body release not confirmed faults with E2882 and Y untouched",errorCode==2882 && (outputs&3u)==0);
+        if(variant){
+            prepare();sPhase=DFSM_DECAP;xSL.isBusy=1;CDecapping_Step=CDecapping_Move_PrevY;
+            xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Close=1;gTriggerCount=1000;Step_StartTick=gTriggerCount;frame();
+            CHECK("cap lost after DECAP faults with E2873 before releasing the Body",errorCode==2873 && !(outputs&(1u<<AIR_CT_BODY_UNGRIP_PIN)));
+        }
     }
+    /* PAUSE 시간은 추가 2초 대기에서 빠진다 */
+    prepare();sPhase=DFSM_CAP;xSL.isBusy=1;CDecapping_Step=CDecapping_Move_PrevY;
+    gTriggerCount=1000;Step_StartTick=gTriggerCount;frame();
+    xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open=1;frame();
+    xAT=ACTION_PAUSE;frame();
+    gTriggerCount+=500;frame();
+    xAT=ACTION_RESUME;frame();
+    gTriggerCount+=EXPECT_SETTLE_TICKS-1;frame();
+    CHECK("pause time is excluded from the Body release settle wait",(outputs&3u)==0 && !xSL.isError);
+    gTriggerCount++;frame();
+    CHECK("resume finishes the remaining settle wait and moves Y",(outputs&(1u<<Y_PIN_F_CONTROLLER)) && !xSL.isError);
+    xAT=ACTION_NONE;
     /* 새 순서: 시작 시 오류로 잡힌 채 남은 Body를 먼저 풀고 나서 Y 후진 */
     prepare();sPhase=DFSM_DECAP;xSL.isBusy=1;CDecapping_Step=CDecapping_Idle;
     outputs=(1u<<AIR_CT_BODY_GRIP_PIN);gTriggerCount=2000;frame();
     CHECK("start releases a held Body before pulling Y back",
           !(outputs&(1u<<AIR_CT_BODY_GRIP_PIN)) && (outputs&(1u<<AIR_CT_BODY_UNGRIP_PIN)) && (outputs&3u)==0);
-    gTriggerCount+=EXPECT_BODY_TICKS-1;frame();
-    CHECK("Y Back waits for the Body release dwell at start",(outputs&3u)==0);
-    gTriggerCount++;frame();
+    gTriggerCount+=EXPECT_BODY_TICKS;frame();
+    CHECK("Y Back waits for the Body opening at start",(outputs&3u)==0);
+    xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open=1;frame();
     CHECK("Y Back starts after the release dwell, Body grip only after Y Back",
           (outputs&(1u<<Y_PIN_B_CONTROLLER)) && !(outputs&(1u<<AIR_CT_BODY_GRIP_PIN)) && moveCount==0);
+    /* CAP 시작: 뚜껑을 물고 있지 않으면(0/0 아님) 아무것도 움직이지 않고 E2874 */
+    for(int variant=0;variant<2;variant++){
+        prepare();sPhase=variant?DFSM_UCAP:DFSM_CAP;xSL.isBusy=1;CDecapping_Step=CDecapping_Idle;
+        xSL.CDecapping_Sensor.CT_Cap_Grip_Detect_Open=1;outputs=0;gTriggerCount=8000;frame();
+        CHECK("CAP without a cap faults with E2874 before any output or move",errorCode==2874 && moveCount==0 && outputs==0);
+    }
     /* CAP: Z가 Up 위치에 도착한 뒤 CAP_UP_DWELL_MS 동안 회전·하강하지 않는다 */
     for(int variant=0;variant<2;variant++){
         prepare();sPhase=variant?DFSM_UCAP:DFSM_CAP;xSL.isBusy=1;CDecapping_Step=CDecapping_sData_Capping;
@@ -155,11 +204,28 @@ int main(void){
     CHECK("HOME releases the Body before any Y output",
           !(outputs&(1u<<AIR_CT_BODY_GRIP_PIN)) && (outputs&(1u<<AIR_CT_BODY_UNGRIP_PIN)) && (outputs&3u)==0 &&
           HomingSeq.Step==CDECAP_HOMING_BODY_RELEASE);
-    gTriggerCount+=EXPECT_BODY_TICKS-1;frame();
-    CHECK("HOME Y Forward waits for the Body release dwell",(outputs&3u)==0);
+    gTriggerCount+=EXPECT_BODY_TICKS;frame();
+    CHECK("HOME Y Forward waits for the Body opening",(outputs&3u)==0);
+    xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open=1;frame();
+    CHECK("HOME Body release completion starts the extra settle wait",
+          (outputs&3u)==0 && HomingSeq.Step==CDECAP_HOMING_BODY_RELEASE_SETTLE);
+    gTriggerCount+=EXPECT_SETTLE_TICKS-1;frame();
+    CHECK("HOME Y Forward waits the extra 2 s after the Body release",(outputs&3u)==0);
     gTriggerCount++;frame();
-    CHECK("HOME Y Forward starts after the Body release dwell",
+    CHECK("HOME Y Forward starts 2 s after the Body release completes",
           (outputs&(1u<<Y_PIN_F_CONTROLLER)) && !(outputs&(1u<<Y_PIN_B_CONTROLLER)) && HomingSeq.Step==CDECAP_HOMING_Y_WAIT);
+    /* HOME 시작: Cap만 풀고 Body는 잡은 채로 Z 탐색에 들어간다(2026-11-25) */
+    prepare();sPhase=DFSM_HOME;xSL.isBusy=1;xSL.isHomed=0;CLR_STARTED(SUB_HOMEZ);HomingSeq.Step=CDECAP_HOMING_NONE;
+    outputs=(1u<<AIR_CT_BODY_GRIP_PIN)|(1u<<AIR_CT_CAP_GRIP_PIN);gTriggerCount=7000;frame();
+    CHECK("HOME start releases the Cap but keeps the Body gripped",
+          (outputs&(1u<<AIR_CT_BODY_GRIP_PIN)) && !(outputs&(1u<<AIR_CT_BODY_UNGRIP_PIN)) &&
+          !(outputs&(1u<<AIR_CT_CAP_GRIP_PIN)) && (outputs&(1u<<AIR_CT_CAP_UNGRIP_PIN)) &&
+          (outputs&3u)==0 && HomingSeq.Step==CDECAP_HOMING_GRIP_RELEASE);
+    gTriggerCount+=EXPECT_HOME_CAP_TICKS-1;frame();
+    CHECK("HOME Z search waits for the Cap release time",HomingSeq.Step==CDECAP_HOMING_GRIP_RELEASE && homeMoves==0);
+    gTriggerCount++;frame();
+    CHECK("HOME Z search begins with the Body still gripped",
+          HomingSeq.Step==CDECAP_HOMING_H_SEARCH && (outputs&(1u<<AIR_CT_BODY_GRIP_PIN)) && (outputs&3u)==0);
     /* ORG: Z 0 복귀 → Body 해제(오류 후 잡힌 채 남은 경우) → 열림 확인 또는 최소 시간 → Y 전진 */
     prepare();position[aZ]=-50000;outputs=(1u<<AIR_CT_BODY_GRIP_PIN);gTriggerCount=3000;
     CDecap_Action_Statemachine(ACTION_ORIGIN);
@@ -168,16 +234,22 @@ int main(void){
     position[aZ]=0;frame();
     CHECK("ORG releases the Body after Z arrives, before any Y output",
           !(outputs&(1u<<AIR_CT_BODY_GRIP_PIN)) && (outputs&(1u<<AIR_CT_BODY_UNGRIP_PIN)) && (outputs&3u)==0);
-    gTriggerCount+=EXPECT_BODY_TICKS-1;frame();
-    CHECK("ORG Y Forward waits for the Body release dwell",(outputs&3u)==0);
+    gTriggerCount+=EXPECT_BODY_TICKS;frame();
+    CHECK("ORG Y Forward waits for the Body opening",(outputs&3u)==0);
+    xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open=1;frame();
+    CHECK("ORG Body release completion starts the extra settle wait",(outputs&3u)==0 && Origin_Step==Recovery_Body_Release_Settle);
+    gTriggerCount+=EXPECT_SETTLE_TICKS-1;frame();
+    CHECK("ORG Y Forward waits the extra 2 s after the Body release",(outputs&3u)==0);
     gTriggerCount++;frame();
-    CHECK("ORG Y Forward starts after the Body release dwell",(outputs&(1u<<Y_PIN_F_CONTROLLER)) && !(outputs&(1u<<Y_PIN_B_CONTROLLER)));
+    CHECK("ORG Y Forward starts 2 s after the Body release completes",(outputs&(1u<<Y_PIN_F_CONTROLLER)) && !(outputs&(1u<<Y_PIN_B_CONTROLLER)));
     xSL.CDecapping_Sensor.Y_F_Limit_Sensor=0;xSL.CDecapping_Sensor.Y_B_Limit_Sensor=1;frame();frame();frame();
     CHECK("ORG completes at Y Forward with the Body released",
           CDecap_GetPhase()==DFSM_IDLE && CDecap_GetOperationResult()==2 && !xSL.isError && (outputs&3u)==0);
     prepare();position[aZ]=0;gTriggerCount=4000;CDecap_Action_Statemachine(ACTION_ORIGIN);frame();
     xSL.CDecapping_Sensor.CT_Body_Grip_Detect_Open=1;frame();
-    CHECK("ORG with the Body already open moves Y without the dwell",(outputs&(1u<<Y_PIN_F_CONTROLLER)) && !xSL.isError);
+    CHECK("ORG with the Body already open still waits the extra 2 s",(outputs&3u)==0 && Origin_Step==Recovery_Body_Release_Settle);
+    gTriggerCount+=EXPECT_SETTLE_TICKS;frame();
+    CHECK("ORG with the Body already open moves Y after the extra 2 s",(outputs&(1u<<Y_PIN_F_CONTROLLER)) && !xSL.isError);
     return failures?1:0;
 }
 '''

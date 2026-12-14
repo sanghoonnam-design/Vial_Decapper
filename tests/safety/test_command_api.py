@@ -16,7 +16,7 @@ typedef int tsXCommandMapping;
 bool gZCapUpPosSavePending; S32 gZCapUpPosPendingValue;
 '''
 code+=ns["stripped"](ns["read"]("App/Task/_10_XCommand_Module.h"))
-for name in ["GetParamInt","GetParamFloat","RPL_SetParameter","API_NoArgs","API_AddParamFloat"]:
+for name in ["GetParamInt","GetParamFloat","RDecap_TurnsToPulse","RDecap_AddTurns","ZMm_ParamToPulse","ZMm_AddValue","RTurn_ParamToPulse","RTurn_AddValue","RPL_SetParameter","API_NoArgs","API_AddParamFloat"]:
     code+=ns["function"](ns["module"].replace("__attribute__((unused)) ", ""),name)
 for name in ["CMD_Handle_GPOS","CMD_Handle_TEACH","CMD_Handle_PGET","CMD_Handle_PCONFIG","CMD_Handle_GSTATE","CMD_Handle_GSENSOR","CMD_Handle_GLR","CMD_Handle_LongRun","CMD_Handle_DECAP","CMD_Handle_CAP","CMD_Handle_UDECAP","CMD_Handle_UCAP"]:
     code+=ns["function"](ns["module"],name) or ('void '+name+'(const tsXParsedData*p,U08 c){strcpy(response,"MISSING");}\n')
